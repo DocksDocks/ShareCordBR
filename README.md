@@ -70,7 +70,7 @@ Clique no ícone de engrenagem (**⚙**) no canto superior direito para abrir as
 - **Preciso pagar VPN ou ter conta no Proton?** Não. O plano gratuito do Proton VPN não tem limite mensal de dados, e o ShareCordBR também aceita qualquer arquivo `.conf` WireGuard fora do Brasil.
 - **Afeta o ping dos meus jogos?** Não. Apenas os processos selecionados do Discord usam o túnel; jogos, navegador e outros apps continuam saindo direto pela sua internet no Brasil.
 - **Altera arquivos do Discord?** Não. Nenhum executável ou arquivo (`app.asar`) do Discord é modificado.
-- **Como fico sabendo de atualizações?** Quando houver uma nova release estável no GitHub, um ícone verde discreto de download aparece automaticamente ao lado de `ShareCordBR 1.0` no topo da janela.
+- **Como fico sabendo de atualizações?** Quando houver uma nova release estável no GitHub, um ícone verde discreto de download aparece automaticamente ao lado de `ShareCordBR` no topo da janela.
 
 ---
 

@@ -35,7 +35,7 @@ const PROTON_API_VERSION: &str = "3";
 const PROTON_LOCALE: &str = "pt_BR";
 const GITHUB_API_HOST: &str = "api.github.com";
 const GITHUB_LATEST_WIN_APP_PATH: &str = "/repos/ProtonVPN/win-app/releases/latest";
-const GITHUB_USER_AGENT: &str = "ShareCordBR/1.0";
+const GITHUB_USER_AGENT: &str = concat!("ShareCordBR/", env!("CARGO_PKG_VERSION"));
 const PROTON_LOGICALS_PATH: &str =
     "/vpn/v1/logicals?SecureCoreFilter=all&WithState=true&WithEntriesForProtocols=WireGuardUDP";
 

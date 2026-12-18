@@ -4,7 +4,7 @@ members = ["crates/golive-core", "crates/golive-app"]
 default-members = ["crates/golive-core", "crates/golive-app"]
 
 [workspace.package]
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 license = "MIT"
 

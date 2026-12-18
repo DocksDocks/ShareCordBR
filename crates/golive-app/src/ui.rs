@@ -300,8 +300,8 @@ impl AppState {
             "update-available" => {
                 s.apply_demo_ready_scene(false, RoutingMode::Full);
                 s.available_update = Some(AppUpdateInfo {
-                    version: "1.1.0".into(),
-                    release_url: "https://github.com/DocksDocks/ShareCordBR/releases/tag/v1.1.0"
+                    version: "1.2.0".into(),
+                    release_url: "https://github.com/DocksDocks/ShareCordBR/releases/tag/v1.2.0"
                         .into(),
                 });
             }
@@ -1179,6 +1179,11 @@ fn compact_button(
     )
 }
 
+fn app_display_version() -> &'static str {
+    let v = env!("CARGO_PKG_VERSION");
+    v.strip_suffix(".0").unwrap_or(v)
+}
+
 fn render_titlebar(s: &AppState, p: Palette, dark: bool, scale: f32, insets: ChromeInsets) -> El {
     let update_ver = s.available_update.as_ref().map(|u| u.version.as_str());
     memo(
@@ -1198,7 +1203,11 @@ fn render_titlebar(s: &AppState, p: Palette, dark: bool, scale: f32, insets: Chr
                 .center_y()
                 .child(brand_mark(p))
                 .child(text_static("ShareCordBR").font(T_BRAND).color(p.text))
-                .child(text_static("1.0").font(T_CAPTION).color(p.text_muted));
+                .child(
+                    text_static(app_display_version())
+                        .font(T_CAPTION)
+                        .color(p.text_muted),
+                );
 
             if let Some(ver) = update_ver {
                 let update_label = format!("Atualização disponível: v{ver}");

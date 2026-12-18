@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const APP_RELEASES_API_HOST: &str = "api.github.com";
 pub const APP_RELEASES_API_PATH: &str = "/repos/DocksDocks/ShareCordBR/releases/latest";
 pub const APP_RELEASES_URL_PREFIX: &str = "https://github.com/DocksDocks/ShareCordBR/releases/";
-const APP_UPDATE_USER_AGENT: &str = "ShareCordBR/1.0";
+const APP_UPDATE_USER_AGENT: &str = concat!("ShareCordBR/", env!("CARGO_PKG_VERSION"));
 const UPDATE_CACHE_FILE: &str = "update-cache.json";
 const UPDATE_CACHE_TTL_SECS: u64 = 12 * 60 * 60;
 
