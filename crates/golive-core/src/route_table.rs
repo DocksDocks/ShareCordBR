@@ -1,4 +1,5 @@
-use crate::routes::IpPrefix;
+use crate::routes::{IpPrefix, exclude_addrs};
+use std::net::IpAddr;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AdapterStats {
@@ -41,22 +42,76 @@ pub(crate) fn compute_prefix_diff(
 #[cfg(windows)]
 mod win {
     use super::*;
+    use std::ffi::c_void;
     use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
     use std::time::{Duration, Instant};
+    use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::NetworkManagement::IpHelper::{
-        ConvertInterfaceAliasToLuid, CreateIpForwardEntry2, DeleteIpForwardEntry2, GetIfEntry2,
-        InitializeIpForwardEntry, MIB_IF_ROW2, MIB_IPFORWARD_ROW2,
+        CancelMibChangeNotify2, ConvertInterfaceAliasToLuid, CreateIpForwardEntry2,
+        DeleteIpForwardEntry2, FreeMibTable, GetBestInterfaceEx, GetBestRoute2, GetIfEntry2,
+        GetIpForwardTable2, GetIpInterfaceEntry, InitializeIpForwardEntry,
+        InitializeIpInterfaceEntry, MIB_IF_ROW2, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2,
+        MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE, NotifyRouteChange2, SetIpInterfaceEntry,
     };
     use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
     use windows_sys::Win32::Networking::WinSock::{
-        AF_INET, AF_INET6, IN_ADDR, IN6_ADDR, MIB_IPPROTO_NETMGMT, SOCKADDR_IN, SOCKADDR_IN6,
+        AF_INET, AF_INET6, AF_UNSPEC, IN_ADDR, IN6_ADDR, MIB_IPPROTO_NETMGMT, SOCKADDR_IN,
+        SOCKADDR_IN6, SOCKADDR_INET,
     };
 
     const ERROR_NOT_FOUND: u32 = 1168;
     const ERROR_ALREADY_EXISTS_ROUTE: u32 = 5010;
     const FAMILY_BACKOFF: Duration = Duration::from_secs(15);
     const RETRY_DELAYS_MS: &[u64] = &[16, 32, 64, 128, 150, 150];
+    const WINTUN_METRIC: u32 = 100;
+
+    #[derive(Clone, Copy)]
+    struct PhysGateway {
+        luid: NET_LUID_LH,
+        next_hop: SOCKADDR_INET,
+    }
+
+    impl PartialEq for PhysGateway {
+        fn eq(&self, other: &Self) -> bool {
+            let l1 = unsafe { self.luid.Value };
+            let l2 = unsafe { other.luid.Value };
+            if l1 != l2 {
+                return false;
+            }
+            let f1 = unsafe { self.next_hop.si_family };
+            let f2 = unsafe { other.next_hop.si_family };
+            if f1 != f2 {
+                return false;
+            }
+            match f1 {
+                AF_INET => {
+                    let a = unsafe { self.next_hop.Ipv4.sin_addr.S_un.S_addr };
+                    let b = unsafe { other.next_hop.Ipv4.sin_addr.S_un.S_addr };
+                    a == b
+                }
+                AF_INET6 => {
+                    let a = unsafe { self.next_hop.Ipv6.sin6_addr.u.Byte };
+                    let b = unsafe { other.next_hop.Ipv6.sin6_addr.u.Byte };
+                    a == b
+                }
+                _ => false,
+            }
+        }
+    }
+
+    unsafe extern "system" fn route_change_cb(
+        caller_context: *const c_void,
+        _row: *const MIB_IPFORWARD_ROW2,
+        _notification_type: MIB_NOTIFICATION_TYPE,
+    ) {
+        if !caller_context.is_null() {
+            let flag = unsafe { &*(caller_context as *const AtomicBool) };
+            flag.store(true, Ordering::Release);
+        }
+    }
 
     pub struct RouteController {
         luid: NET_LUID_LH,
@@ -66,6 +121,16 @@ mod win {
         want_buf: Vec<IpPrefix>,
         add_buf: Vec<IpPrefix>,
         remove_buf: Vec<IpPrefix>,
+        phys_v4: Option<PhysGateway>,
+        phys_v6: Option<PhysGateway>,
+        bypass_template_v4: Option<MIB_IPFORWARD_ROW2>,
+        bypass_template_v6: Option<MIB_IPFORWARD_ROW2>,
+        bypass_installed: Vec<IpPrefix>,
+        bypass_want_buf: Vec<IpPrefix>,
+        bypass_add_buf: Vec<IpPrefix>,
+        bypass_remove_buf: Vec<IpPrefix>,
+        route_dirty: Arc<AtomicBool>,
+        notify_handle: HANDLE,
         v4_backoff_until: Option<Instant>,
         v6_backoff_until: Option<Instant>,
     }
@@ -76,21 +141,53 @@ mod win {
             let err = with_utf16_z(alias, |ptr| unsafe {
                 ConvertInterfaceAliasToLuid(ptr, &mut luid)
             });
-            if err == 0 {
-                Ok(Some(Self {
-                    luid,
-                    template_v4: init_row_template(luid, false),
-                    template_v6: init_row_template(luid, true),
-                    installed: Vec::new(),
-                    want_buf: Vec::new(),
-                    add_buf: Vec::new(),
-                    remove_buf: Vec::new(),
-                    v4_backoff_until: None,
-                    v6_backoff_until: None,
-                }))
-            } else {
-                Ok(None)
+            if err != 0 {
+                return Ok(None);
             }
+
+            // Raise Wintun metric above Ethernet/Wi-Fi (25–55) so Wintun never hijacks LAN
+            // multicast/broadcast/SMHNR DNS or wins equal-prefix ties against physical bypasses.
+            set_wintun_interface_metric(luid, AF_INET, WINTUN_METRIC);
+            set_wintun_interface_metric(luid, AF_INET6, WINTUN_METRIC);
+
+            let phys_v4 = find_physical_gateway(luid, false);
+            let phys_v6 = find_physical_gateway(luid, true);
+            let bypass_template_v4 = phys_v4.map(|g| init_bypass_template(g, false));
+            let bypass_template_v6 = phys_v6.map(|g| init_bypass_template(g, true));
+
+            let route_dirty = Arc::new(AtomicBool::new(false));
+            let mut notify_handle: HANDLE = core::ptr::null_mut();
+            let _ = unsafe {
+                NotifyRouteChange2(
+                    AF_UNSPEC,
+                    Some(route_change_cb),
+                    Arc::as_ptr(&route_dirty) as *const c_void,
+                    0,
+                    &mut notify_handle,
+                )
+            };
+
+            Ok(Some(Self {
+                luid,
+                template_v4: init_row_template(luid, false),
+                template_v6: init_row_template(luid, true),
+                installed: Vec::new(),
+                want_buf: Vec::new(),
+                add_buf: Vec::new(),
+                remove_buf: Vec::new(),
+                phys_v4,
+                phys_v6,
+                bypass_template_v4,
+                bypass_template_v6,
+                bypass_installed: Vec::new(),
+                bypass_want_buf: Vec::new(),
+                bypass_add_buf: Vec::new(),
+                bypass_remove_buf: Vec::new(),
+                route_dirty,
+                notify_handle,
+                v4_backoff_until: None,
+                v6_backoff_until: None,
+            }))
         }
 
         pub fn wait_for_adapter(alias: &str, timeout: Duration) -> Result<Self, String> {
@@ -111,8 +208,142 @@ mod win {
             }
         }
 
+        pub fn refresh_physical_gateway_if_changed(&mut self) -> bool {
+            if !self.route_dirty.swap(false, Ordering::AcqRel) {
+                return false;
+            }
+            let new_v4 = find_physical_gateway(self.luid, false);
+            let new_v6 = find_physical_gateway(self.luid, true);
+            if new_v4 == self.phys_v4 && new_v6 == self.phys_v6 {
+                return false;
+            }
+            // Make-before-break migration of physical bypass routes.
+            let old_t4 = self.bypass_template_v4;
+            let old_t6 = self.bypass_template_v6;
+            let new_t4 = new_v4.map(|g| init_bypass_template(g, false));
+            let new_t6 = new_v6.map(|g| init_bypass_template(g, true));
+
+            let mut migrated = Vec::with_capacity(self.bypass_installed.len());
+            for &prefix in &self.bypass_installed {
+                let target_tmpl = if prefix.is_v6() {
+                    new_t6.as_ref()
+                } else {
+                    new_t4.as_ref()
+                };
+                if let Some(t) = target_tmpl {
+                    let row = row_for_prefix_single(t, prefix);
+                    if add_row_with_retry(&row, false, 0).is_ok() {
+                        migrated.push(prefix);
+                    }
+                }
+                let old_tmpl = if prefix.is_v6() {
+                    old_t6.as_ref()
+                } else {
+                    old_t4.as_ref()
+                };
+                if let Some(t) = old_tmpl {
+                    let row = row_for_prefix_single(t, prefix);
+                    let _ = unsafe { DeleteIpForwardEntry2(&row) };
+                }
+            }
+            self.phys_v4 = new_v4;
+            self.phys_v6 = new_v6;
+            self.bypass_template_v4 = new_t4;
+            self.bypass_template_v6 = new_t6;
+            self.bypass_installed = migrated;
+            self.bypass_installed.sort_unstable();
+            true
+        }
+
         pub fn sync(&mut self, desired: &[IpPrefix]) -> Result<(), String> {
             self.sync_with_options(desired, true)
+        }
+
+        /// Make-before-break split sync using physical-NIC `/32` & `/128` bypass routes whenever
+        /// a physical underlay exists for that address family (falling back to CIDR carving only
+        /// for families without a physical default route).
+        pub fn sync_split(
+            &mut self,
+            tun_desired: &[IpPrefix],
+            bypass_ips: &[IpAddr],
+            allow_retry: bool,
+        ) -> Result<(), String> {
+            let mut carve_fallback: Vec<IpAddr> = Vec::new();
+            self.bypass_want_buf.clear();
+            for &ip in bypass_ips {
+                let has_phys = if ip.is_ipv6() {
+                    self.bypass_template_v6.is_some()
+                } else {
+                    self.bypass_template_v4.is_some()
+                };
+                if has_phys {
+                    self.bypass_want_buf.push(IpPrefix::from_ip(ip));
+                } else {
+                    carve_fallback.push(ip);
+                }
+            }
+            self.bypass_want_buf.sort_unstable();
+            self.bypass_want_buf.dedup();
+
+            // 1. Add new physical-NIC bypass routes FIRST so BR voice never drops a packet.
+            compute_prefix_diff(
+                &self.bypass_installed,
+                &self.bypass_want_buf,
+                &mut self.bypass_add_buf,
+                &mut self.bypass_remove_buf,
+            );
+            let mut bypass_dirty = false;
+            for &prefix in &self.bypass_add_buf {
+                let tmpl = if prefix.is_v6() {
+                    self.bypass_template_v6.as_ref()
+                } else {
+                    self.bypass_template_v4.as_ref()
+                };
+                if let Some(t) = tmpl {
+                    let row = row_for_prefix_single(t, prefix);
+                    if add_row_with_retry(&row, false, 0).is_ok() {
+                        self.bypass_installed.push(prefix);
+                        bypass_dirty = true;
+                    }
+                }
+            }
+            if bypass_dirty {
+                self.bypass_installed.sort_unstable();
+            }
+
+            // 2. Sync Wintun prefixes (dropping exact /32 / /128 matches to bypasses to prevent ties).
+            let effective_tun: Vec<IpPrefix> = if !carve_fallback.is_empty() {
+                exclude_addrs(tun_desired, &carve_fallback)
+            } else if !self.bypass_want_buf.is_empty() {
+                tun_desired
+                    .iter()
+                    .copied()
+                    .filter(|p| !p.is_single_ip() || self.bypass_want_buf.binary_search(p).is_err())
+                    .collect()
+            } else {
+                tun_desired.to_vec()
+            };
+            let tun_res = self.sync_with_options(&effective_tun, allow_retry);
+
+            // 3. Delete obsolete physical-NIC bypass routes LAST.
+            if !self.bypass_remove_buf.is_empty() {
+                for &prefix in &self.bypass_remove_buf {
+                    let tmpl = if prefix.is_v6() {
+                        self.bypass_template_v6.as_ref()
+                    } else {
+                        self.bypass_template_v4.as_ref()
+                    };
+                    if let Some(t) = tmpl {
+                        let row = row_for_prefix_single(t, prefix);
+                        let _ = unsafe { DeleteIpForwardEntry2(&row) };
+                    }
+                }
+                let rem = &self.bypass_remove_buf;
+                self.bypass_installed
+                    .retain(|p| rem.binary_search(p).is_err());
+            }
+
+            tun_res
         }
 
         pub fn sync_with_options(
@@ -141,14 +372,18 @@ mod win {
             let v6_backed_off = self.v6_backoff_until.is_some_and(|until| now < until);
 
             let mut installed_dirty = false;
+            let mut v4_succeeded = false;
             let mut v4_attempted = false;
             let mut first_v4_err: Option<(IpPrefix, u32)> = None;
             let mut first_v6_err: Option<(IpPrefix, u32)> = None;
 
-            // Process make-before-break independently per address family so a failing IPv6 route
-            // never delays IPv4 route installation or deletion.
             let v4_add_end = self.add_buf.partition_point(|p| !p.is_v6());
             let v4_rem_end = self.remove_buf.partition_point(|p| !p.is_v6());
+            let full_retries = if allow_retry {
+                RETRY_DELAYS_MS.len()
+            } else {
+                0
+            };
 
             // 1. IPv4 add -> remove
             let mut v4_skip_rest = v4_backed_off;
@@ -162,10 +397,11 @@ mod win {
                     continue;
                 }
                 let row = row_for_prefix(&self.template_v4, &self.template_v6, prefix);
-                match add_row_with_retry(&row, allow_retry) {
+                match add_row_with_retry(&row, allow_retry, full_retries) {
                     Ok(()) => {
                         self.installed.push(prefix);
                         installed_dirty = true;
+                        v4_succeeded = true;
                     }
                     Err(code) => {
                         if code == ERROR_NOT_FOUND {
@@ -189,7 +425,14 @@ mod win {
                     .retain(|p| p.is_v6() || rem_v4.binary_search(p).is_err());
             }
 
-            // 2. IPv6 add -> remove
+            // 2. IPv6 add -> remove (if IPv4 already succeeded, cap IPv6 retry at 1 to eliminate
+            // the 540 ms stall on IPv6-disabled Windows hosts).
+            let v6_retries =
+                if allow_retry && (v4_succeeded || self.installed.iter().any(|p| !p.is_v6())) {
+                    1
+                } else {
+                    full_retries
+                };
             let mut v6_skip_rest = v6_backed_off;
             for idx in v4_add_end..self.add_buf.len() {
                 let prefix = self.add_buf[idx];
@@ -200,7 +443,7 @@ mod win {
                     continue;
                 }
                 let row = row_for_prefix(&self.template_v4, &self.template_v6, prefix);
-                match add_row_with_retry(&row, allow_retry) {
+                match add_row_with_retry(&row, allow_retry, v6_retries) {
                     Ok(()) => {
                         self.installed.push(prefix);
                         installed_dirty = true;
@@ -270,13 +513,155 @@ mod win {
                 let _ = unsafe { DeleteIpForwardEntry2(&row) };
             }
             self.installed.clear();
+
+            for &prefix in &self.bypass_installed {
+                let tmpl = if prefix.is_v6() {
+                    self.bypass_template_v6.as_ref()
+                } else {
+                    self.bypass_template_v4.as_ref()
+                };
+                if let Some(t) = tmpl {
+                    let row = row_for_prefix_single(t, prefix);
+                    let _ = unsafe { DeleteIpForwardEntry2(&row) };
+                }
+            }
+            self.bypass_installed.clear();
         }
     }
 
     impl Drop for RouteController {
         fn drop(&mut self) {
             self.clear();
+            if !self.notify_handle.is_null() {
+                let _ = unsafe { CancelMibChangeNotify2(self.notify_handle) };
+                self.notify_handle = core::ptr::null_mut();
+            }
         }
+    }
+
+    fn set_wintun_interface_metric(luid: NET_LUID_LH, family: u16, metric: u32) {
+        let mut row: MIB_IPINTERFACE_ROW = unsafe { std::mem::zeroed() };
+        unsafe { InitializeIpInterfaceEntry(&mut row) };
+        row.Family = family;
+        row.InterfaceLuid = luid;
+        if unsafe { GetIpInterfaceEntry(&mut row) } == 0 {
+            row.UseAutomaticMetric = 0;
+            row.Metric = metric;
+            if family == AF_INET {
+                // Required by Win32 SetIpInterfaceEntry for AF_INET to avoid ERROR_INVALID_PARAMETER (87).
+                row.SitePrefixLength = 0;
+            }
+            let _ = unsafe { SetIpInterfaceEntry(&mut row) };
+        }
+    }
+
+    fn find_physical_gateway(exclude_luid: NET_LUID_LH, is_v6: bool) -> Option<PhysGateway> {
+        let excl_val = unsafe { exclude_luid.Value };
+        let mut probe: SOCKADDR_INET = unsafe { std::mem::zeroed() };
+        if is_v6 {
+            probe.si_family = AF_INET6;
+            let mut sa: SOCKADDR_IN6 = unsafe { std::mem::zeroed() };
+            sa.sin6_family = AF_INET6;
+            sa.sin6_addr =
+                ipv6_to_in6_addr(Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111));
+            probe.Ipv6 = sa;
+        } else {
+            probe.si_family = AF_INET;
+            let mut sa: SOCKADDR_IN = unsafe { std::mem::zeroed() };
+            sa.sin_family = AF_INET;
+            sa.sin_addr = ipv4_to_in_addr(Ipv4Addr::new(1, 1, 1, 1));
+            probe.Ipv4 = sa;
+        }
+
+        let mut best: MIB_IPFORWARD_ROW2 = unsafe { std::mem::zeroed() };
+        let mut best_src: SOCKADDR_INET = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            GetBestRoute2(
+                core::ptr::null(),
+                0,
+                core::ptr::null(),
+                &probe,
+                0,
+                &mut best,
+                &mut best_src,
+            )
+        };
+        if rc == 0 && unsafe { best.InterfaceLuid.Value } != excl_val {
+            return Some(PhysGateway {
+                luid: best.InterfaceLuid,
+                next_hop: best.NextHop,
+            });
+        }
+
+        // Fallback: scan forwarding table for lowest-metric default route not on Wintun.
+        let family = if is_v6 { AF_INET6 } else { AF_INET };
+        let mut table_ptr: *mut MIB_IPFORWARD_TABLE2 = core::ptr::null_mut();
+        if unsafe { GetIpForwardTable2(family, &mut table_ptr) } != 0 || table_ptr.is_null() {
+            return None;
+        }
+        let mut found: Option<(u32, PhysGateway)> = None;
+        let table = unsafe { &*table_ptr };
+        let rows =
+            unsafe { core::slice::from_raw_parts(table.Table.as_ptr(), table.NumEntries as usize) };
+        for r in rows {
+            if r.DestinationPrefix.PrefixLength == 0 && unsafe { r.InterfaceLuid.Value } != excl_val
+            {
+                let metric = r.Metric;
+                if found.is_none_or(|(m, _)| metric < m) {
+                    found = Some((
+                        metric,
+                        PhysGateway {
+                            luid: r.InterfaceLuid,
+                            next_hop: r.NextHop,
+                        },
+                    ));
+                }
+            }
+        }
+        unsafe { FreeMibTable(table_ptr as *const c_void) };
+        found.map(|(_, g)| g)
+    }
+
+    pub fn query_uplink_mtu(peer_ip: IpAddr) -> Option<u16> {
+        let mut sa: SOCKADDR_INET = unsafe { std::mem::zeroed() };
+        match peer_ip {
+            IpAddr::V4(v4) => {
+                sa.si_family = AF_INET;
+                let mut s4: SOCKADDR_IN = unsafe { std::mem::zeroed() };
+                s4.sin_family = AF_INET;
+                s4.sin_addr = ipv4_to_in_addr(v4);
+                sa.Ipv4 = s4;
+            }
+            IpAddr::V6(v6) => {
+                sa.si_family = AF_INET6;
+                let mut s6: SOCKADDR_IN6 = unsafe { std::mem::zeroed() };
+                s6.sin6_family = AF_INET6;
+                s6.sin6_addr = ipv6_to_in6_addr(v6);
+                sa.Ipv6 = s6;
+            }
+        }
+        let mut if_index: u32 = 0;
+        let rc = unsafe { GetBestInterfaceEx(&sa as *const _ as *mut _, &mut if_index) };
+        if rc != 0 || if_index == 0 {
+            return None;
+        }
+        let mut row: MIB_IF_ROW2 = unsafe { std::mem::zeroed() };
+        row.InterfaceIndex = if_index;
+        if unsafe { GetIfEntry2(&mut row) } != 0 {
+            return None;
+        }
+        // Ignore ShareCordBR itself if somehow matched.
+        let alias_end = row
+            .Alias
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(row.Alias.len());
+        let alias = String::from_utf16_lossy(&row.Alias[..alias_end]);
+        if alias.eq_ignore_ascii_case(crate::singbox::TUN_INTERFACE_NAME) {
+            return None;
+        }
+        let mtu = row.Mtu;
+        (1280..=9000).contains(&mtu).then_some(mtu as u16)
     }
 
     fn with_utf16_z<R>(s: &str, f: impl FnOnce(*const u16) -> R) -> R {
@@ -320,9 +705,13 @@ mod win {
         }
     }
 
-    fn add_row_with_retry(row: &MIB_IPFORWARD_ROW2, allow_retry: bool) -> Result<(), u32> {
-        let max_retries = if allow_retry {
-            RETRY_DELAYS_MS.len()
+    fn add_row_with_retry(
+        row: &MIB_IPFORWARD_ROW2,
+        allow_retry: bool,
+        max_retries: usize,
+    ) -> Result<(), u32> {
+        let cap = if allow_retry {
+            max_retries.min(RETRY_DELAYS_MS.len())
         } else {
             0
         };
@@ -332,12 +721,18 @@ mod win {
             if err == 0 || err == ERROR_ALREADY_EXISTS_ROUTE {
                 return Ok(());
             }
-            if err != ERROR_NOT_FOUND || attempt >= max_retries {
+            if err != ERROR_NOT_FOUND || attempt >= cap {
                 return Err(err);
             }
             thread::sleep(Duration::from_millis(RETRY_DELAYS_MS[attempt]));
             attempt += 1;
         }
+    }
+
+    fn init_bypass_template(gw: PhysGateway, is_v6: bool) -> MIB_IPFORWARD_ROW2 {
+        let mut row = init_row_template(gw.luid, is_v6);
+        row.NextHop = gw.next_hop;
+        row
     }
 
     fn init_row_template(luid: NET_LUID_LH, is_v6: bool) -> MIB_IPFORWARD_ROW2 {
@@ -373,24 +768,35 @@ mod win {
     }
 
     #[inline]
+    fn row_for_prefix_single(
+        template: &MIB_IPFORWARD_ROW2,
+        prefix: IpPrefix,
+    ) -> MIB_IPFORWARD_ROW2 {
+        match prefix {
+            IpPrefix::V4(ip, bits) => {
+                let mut row = *template;
+                row.DestinationPrefix.PrefixLength = bits;
+                row.DestinationPrefix.Prefix.Ipv4.sin_addr = ipv4_to_in_addr(ip);
+                row
+            }
+            IpPrefix::V6(ip, bits) => {
+                let mut row = *template;
+                row.DestinationPrefix.PrefixLength = bits;
+                row.DestinationPrefix.Prefix.Ipv6.sin6_addr = ipv6_to_in6_addr(ip);
+                row
+            }
+        }
+    }
+
+    #[inline]
     fn row_for_prefix(
         template_v4: &MIB_IPFORWARD_ROW2,
         template_v6: &MIB_IPFORWARD_ROW2,
         prefix: IpPrefix,
     ) -> MIB_IPFORWARD_ROW2 {
         match prefix {
-            IpPrefix::V4(ip, bits) => {
-                let mut row = *template_v4;
-                row.DestinationPrefix.PrefixLength = bits;
-                row.DestinationPrefix.Prefix.Ipv4.sin_addr = ipv4_to_in_addr(ip);
-                row
-            }
-            IpPrefix::V6(ip, bits) => {
-                let mut row = *template_v6;
-                row.DestinationPrefix.PrefixLength = bits;
-                row.DestinationPrefix.Prefix.Ipv6.sin6_addr = ipv6_to_in6_addr(ip);
-                row
-            }
+            IpPrefix::V4(..) => row_for_prefix_single(template_v4, prefix),
+            IpPrefix::V6(..) => row_for_prefix_single(template_v6, prefix),
         }
     }
 
@@ -431,8 +837,22 @@ mod win {
             })
         }
 
+        pub fn refresh_physical_gateway_if_changed(&mut self) -> bool {
+            false
+        }
+
         pub fn sync(&mut self, desired: &[IpPrefix]) -> Result<(), String> {
             self.sync_with_options(desired, true)
+        }
+
+        pub fn sync_split(
+            &mut self,
+            tun_desired: &[IpPrefix],
+            bypass_ips: &[IpAddr],
+            allow_retry: bool,
+        ) -> Result<(), String> {
+            let carved = exclude_addrs(tun_desired, bypass_ips);
+            self.sync_with_options(&carved, allow_retry)
         }
 
         pub fn sync_with_options(
@@ -458,9 +878,13 @@ mod win {
     pub fn query_adapter_stats(_alias: &str) -> Option<AdapterStats> {
         None
     }
+
+    pub fn query_uplink_mtu(_peer_ip: IpAddr) -> Option<u16> {
+        None
+    }
 }
 
-pub use win::{RouteController, query_adapter_stats};
+pub use win::{RouteController, query_adapter_stats, query_uplink_mtu};
 
 #[cfg(test)]
 mod tests {
@@ -481,7 +905,6 @@ mod tests {
         assert_eq!(add, vec![p2, p4]);
         assert_eq!(rem, vec![p1]);
 
-        // No-op diff
         compute_prefix_diff(&want, &want, &mut add, &mut rem);
         assert!(add.is_empty());
         assert!(rem.is_empty());

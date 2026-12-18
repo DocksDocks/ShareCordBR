@@ -1,46 +1,62 @@
 use crate::discord::TargetMode;
 use crate::routes::RoutingMode;
 use serde::{Deserialize, Serialize};
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Returns a PID- and sequence-scoped temporary sibling path to prevent concurrent collisions.
 pub fn unique_temp_path(dest: &Path) -> PathBuf {
+    use std::fmt::Write as _;
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let name = dest
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "tmp".to_owned());
-    dest.with_file_name(format!("{name}.{pid}.{seq}.tmp"))
+    let base = dest.file_name().unwrap_or_else(|| "tmp".as_ref());
+    let mut file_name = OsString::with_capacity(base.len() + 32);
+    file_name.push(base);
+    let mut suffix = String::with_capacity(32);
+    let _ = write!(&mut suffix, ".{pid}.{seq}.tmp");
+    file_name.push(&suffix);
+    dest.with_file_name(file_name)
 }
 
 /// Atomically replaces `dest` with `tmp` without a pre-delete gap.
 /// Retries briefly on transient Windows sharing violations (e.g. antivirus scans).
 pub fn atomic_replace_file(tmp: &Path, dest: &Path) -> io::Result<()> {
-    let mut last_err = None;
-    for attempt in 0..4 {
+    atomic_replace_file_with_budget(tmp, dest, Duration::from_millis(35))
+}
+
+/// Atomically replaces `dest` with `tmp`, retrying transient sharing violations up to `max_wait`.
+pub fn atomic_replace_file_with_budget(
+    tmp: &Path,
+    dest: &Path,
+    max_wait: Duration,
+) -> io::Result<()> {
+    let deadline = Instant::now() + max_wait;
+    let mut attempt: u64 = 0;
+    loop {
         match fs::rename(tmp, dest) {
             Ok(()) => return Ok(()),
             Err(e) => {
                 let raw = e.raw_os_error();
                 let transient = matches!(e.kind(), io::ErrorKind::PermissionDenied)
                     || matches!(raw, Some(5) | Some(32) | Some(33));
-                last_err = Some(e);
-                if !transient || attempt == 3 {
-                    break;
+                let now = Instant::now();
+                if !transient || now >= deadline {
+                    return Err(e);
                 }
-                thread::sleep(Duration::from_millis(5 * (attempt as u64 + 1)));
+                attempt = attempt.saturating_add(1);
+                let sleep_ms = (5 * attempt).min(50);
+                let remaining = deadline.saturating_duration_since(now);
+                thread::sleep(Duration::from_millis(sleep_ms).min(remaining));
             }
         }
     }
-    Err(last_err.unwrap_or_else(|| io::Error::other("rename failed")))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,10 +92,10 @@ pub fn data_dir() -> Result<PathBuf, String> {
 
 pub fn load_settings(dir: &Path) -> AppSettings {
     let path = dir.join("settings.json");
-    let Ok(raw) = fs::read_to_string(path) else {
+    let Ok(raw) = fs::read(path) else {
         return AppSettings::default();
     };
-    serde_json::from_str(&raw).unwrap_or_default()
+    serde_json::from_slice(&raw).unwrap_or_default()
 }
 
 pub fn save_settings(dir: &Path, settings: &AppSettings) -> Result<(), String> {
@@ -119,6 +135,21 @@ pub fn resolve_singbox_assets() -> Result<SingBoxAssets, String> {
 pub fn resolve_singbox_assets_prefer_embedded(
     prefer_embedded: bool,
 ) -> Result<SingBoxAssets, String> {
+    let dir = data_dir().ok();
+    resolve_singbox_assets_opt_in(dir.as_deref(), prefer_embedded)
+}
+
+pub fn resolve_singbox_assets_in(
+    data_dir: &Path,
+    prefer_embedded: bool,
+) -> Result<SingBoxAssets, String> {
+    resolve_singbox_assets_opt_in(Some(data_dir), prefer_embedded)
+}
+
+fn resolve_singbox_assets_opt_in(
+    known_data_dir: Option<&Path>,
+    prefer_embedded: bool,
+) -> Result<SingBoxAssets, String> {
     fn check_dir(base: PathBuf, vendor_layout: bool) -> Option<SingBoxAssets> {
         let exe_path = if vendor_layout {
             base.join("sing-box").join("sing-box.exe")
@@ -137,8 +168,8 @@ pub fn resolve_singbox_assets_prefer_embedded(
     }
 
     if prefer_embedded
-        && let Ok(dir) = data_dir()
-        && let Some(found) = check_dir(embedded_runtime_dir(&dir), false)
+        && let Some(dir) = known_data_dir
+        && let Some(found) = check_dir(embedded_runtime_dir(dir), false)
     {
         return Ok(found);
     }
@@ -152,8 +183,8 @@ pub fn resolve_singbox_assets_prefer_embedded(
     }
 
     if !prefer_embedded
-        && let Ok(dir) = data_dir()
-        && let Some(found) = check_dir(embedded_runtime_dir(&dir), false)
+        && let Some(dir) = known_data_dir
+        && let Some(found) = check_dir(embedded_runtime_dir(dir), false)
     {
         return Ok(found);
     }

@@ -7,12 +7,13 @@ description = "Core WireGuard, Discord Normal/Phoenix discovery, route splitting
 
 [dependencies]
 base64 = "0.23"
-ed25519-dalek = "2"
-getrandom = "0.2"
-proton-srp = { git = "https://github.com/ProtonMail/proton-crypto-rs", rev = "3f28b875d94da5e27743d53bab5978fec6e59239" }
+ed25519-dalek = { version = "2", default-features = false, features = ["zeroize"] }
+getrandom = "0.4"
+memchr = "2"
+proton-srp = { git = "https://github.com/ProtonMail/proton-crypto-rs", rev = "3f28b875d94da5e27743d53bab5978fec6e59239", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "0.10"
+sha2 = "0.11"
 zeroize = "1"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
@@ -21,9 +22,12 @@ windows-sys = { version = "0.59", features = [
     "Win32_Networking_WinHttp",
     "Win32_Networking_WinSock",
     "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
     "Win32_System_JobObjects",
     "Win32_System_Registry",
     "Win32_System_Threading",

@@ -3,7 +3,7 @@ use std::fs;
 use std::io::Read as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
-use zeroize::Zeroize as _;
+use zeroize::{Zeroize as _, Zeroizing};
 
 pub const MAX_CONF_BYTES: u64 = 64 * 1024;
 
@@ -225,22 +225,33 @@ impl WireGuardConfig {
         self.effective_mtu_for_peer(None)
     }
 
-    /// Selects the optimal MTU based on outer endpoint family (IPv4 PPPoE safe: 1420; IPv6/unknown: 1412).
+    /// Selects the optimal MTU based on outer endpoint family and actual uplink NIC MTU.
     pub fn effective_mtu_for_peer(&self, resolved_peer_ip: Option<IpAddr>) -> u16 {
+        self.effective_mtu_for_peer_and_link(resolved_peer_ip, None)
+    }
+
+    pub fn effective_mtu_for_peer_and_link(
+        &self,
+        resolved_peer_ip: Option<IpAddr>,
+        uplink_mtu: Option<u16>,
+    ) -> u16 {
         let outer_is_v4 = match resolved_peer_ip {
             Some(IpAddr::V4(_)) => true,
             Some(IpAddr::V6(_)) => false,
             None => self.peer.endpoint_host.parse::<Ipv4Addr>().is_ok(),
         };
-        let (default_mtu, max_mtu) = if outer_is_v4 {
-            (1420u16, 1420u16)
+        let (base_cap, outer_overhead) = if outer_is_v4 {
+            (1420u16, 60u16)
         } else {
-            (1412u16, 1412u16)
+            (1412u16, 80u16)
         };
-        self.interface
-            .mtu
-            .unwrap_or(default_mtu)
-            .clamp(1280, max_mtu)
+        let max_mtu = match uplink_mtu {
+            Some(link_mtu) if link_mtu < 1500 => base_cap
+                .min(link_mtu.saturating_sub(outer_overhead))
+                .max(1280),
+            _ => base_cap,
+        };
+        self.interface.mtu.unwrap_or(max_mtu).clamp(1280, max_mtu)
     }
 
     /// True only when both the client interface and peer AllowedIPs carry IPv6.
@@ -607,62 +618,227 @@ fn parse_endpoint(raw: &str) -> Result<(String, u16), String> {
     Ok((host.to_owned(), port))
 }
 
-fn validate_wg_key(raw: &str, field_name: &str) -> Result<(), String> {
-    let bytes = base64_decode_fixed_32(raw)
-        .map_err(|_| format!("Chave WireGuard invalida em {field_name}."))?;
-    if bytes == [0u8; 32] {
-        return Err(format!("Chave WireGuard nula em {field_name}."));
+fn is_valid_cidr(raw: &str) -> bool {
+    if let Some((ip_part, prefix_part)) = raw.split_once('/') {
+        let Ok(ip) = ip_part.trim().parse::<IpAddr>() else {
+            return false;
+        };
+        let Ok(bits) = prefix_part.trim().parse::<u8>() else {
+            return false;
+        };
+        let max_bits = match ip {
+            IpAddr::V4(_) => 32,
+            IpAddr::V6(_) => 128,
+        };
+        bits <= max_bits
+    } else {
+        raw.trim().parse::<IpAddr>().is_ok()
     }
-    Ok(())
 }
 
-fn base64_decode_fixed_32(input: &str) -> Result<[u8; 32], ()> {
+fn is_valid_endpoint(raw: &str) -> bool {
+    let s = raw.trim();
+    if let Some(rest) = s.strip_prefix('[') {
+        let Some((host, port_part)) = rest.split_once("]:") else {
+            return false;
+        };
+        return host.parse::<Ipv6Addr>().is_ok() && port_part.parse::<u16>().is_ok_and(|p| p != 0);
+    }
+    let Some((host, port_part)) = s.rsplit_once(':') else {
+        return false;
+    };
+    let host = host.trim();
+    if host.is_empty() || host.contains(':') {
+        return false;
+    }
+    if host.parse::<Ipv4Addr>().is_err()
+        && !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    {
+        return false;
+    }
+    port_part.trim().parse::<u16>().is_ok_and(|p| p != 0)
+}
+
+/// Zero-allocation WireGuard `.conf` validator with exact rule parity to `parse_wireguard_conf`.
+pub fn is_valid_wireguard_conf(content: &str) -> bool {
+    let clean = content.strip_prefix('\u{feff}').unwrap_or(content);
+
+    #[derive(Copy, Clone, PartialEq, Eq)]
+    enum Section {
+        None,
+        Interface,
+        Peer,
+    }
+
+    let mut section = Section::None;
+    let mut seen_interface = false;
+    let mut seen_peer = false;
+    let mut skip_extra_peer = false;
+
+    let mut has_address = false;
+    let mut has_private_key = false;
+    let mut has_public_key = false;
+    let mut has_endpoint = false;
+    let mut has_allowed_ips = false;
+
+    for raw_line in clean.lines() {
+        let (content_part, _) = split_comment_once(raw_line);
+        let line = content_part.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let name = line[1..line.len() - 1].trim();
+            if name.eq_ignore_ascii_case("interface") {
+                if seen_interface {
+                    return false;
+                }
+                seen_interface = true;
+                section = Section::Interface;
+                skip_extra_peer = false;
+            } else if name.eq_ignore_ascii_case("peer") {
+                skip_extra_peer = seen_peer;
+                seen_peer = true;
+                section = Section::Peer;
+            } else {
+                return false;
+            }
+            continue;
+        }
+        if skip_extra_peer {
+            continue;
+        }
+        let Some((raw_key, raw_val)) = line.split_once('=') else {
+            return false;
+        };
+        let key = raw_key.trim();
+        let val = raw_val.trim();
+
+        match section {
+            Section::None => return false,
+            Section::Interface => {
+                if key.eq_ignore_ascii_case("address") {
+                    for part in split_csv(val) {
+                        if !is_valid_cidr(part) {
+                            return false;
+                        }
+                        has_address = true;
+                    }
+                } else if key.eq_ignore_ascii_case("privatekey") {
+                    if !is_valid_wg_key(val) {
+                        return false;
+                    }
+                    has_private_key = true;
+                } else if key.eq_ignore_ascii_case("mtu") {
+                    let Ok(parsed) = val.parse::<u16>() else {
+                        return false;
+                    };
+                    if !(576..=9000).contains(&parsed) {
+                        return false;
+                    }
+                }
+            }
+            Section::Peer => {
+                if key.eq_ignore_ascii_case("publickey") {
+                    if !is_valid_wg_key(val) {
+                        return false;
+                    }
+                    has_public_key = true;
+                } else if key.eq_ignore_ascii_case("presharedkey") {
+                    if !val.is_empty() && !is_valid_wg_key(val) {
+                        return false;
+                    }
+                } else if key.eq_ignore_ascii_case("endpoint") {
+                    if !is_valid_endpoint(val) {
+                        return false;
+                    }
+                    has_endpoint = true;
+                } else if key.eq_ignore_ascii_case("allowedips") {
+                    for part in split_csv(val) {
+                        if !is_valid_cidr(part) {
+                            return false;
+                        }
+                        has_allowed_ips = true;
+                    }
+                } else if key.eq_ignore_ascii_case("persistentkeepalive")
+                    && val.parse::<u16>().is_err()
+                {
+                    return false;
+                }
+            }
+        }
+    }
+
+    seen_interface
+        && seen_peer
+        && has_address
+        && has_private_key
+        && has_public_key
+        && has_endpoint
+        && has_allowed_ips
+}
+
+fn is_valid_wg_key(input: &str) -> bool {
+    check_wg_key_in_place(input).is_ok()
+}
+
+fn check_wg_key_in_place(input: &str) -> Result<(), bool> {
     let s = input.trim();
     if s.len() != 44 {
-        return Err(());
+        return Err(false);
     }
     let raw = s.as_bytes();
     if raw[43] != b'=' {
-        return Err(());
+        return Err(false);
     }
-
-    fn val(b: u8) -> Result<u8, ()> {
+    fn val(b: u8) -> Result<u8, bool> {
         match b {
             b'A'..=b'Z' => Ok(b - b'A'),
             b'a'..=b'z' => Ok(b - b'a' + 26),
             b'0'..=b'9' => Ok(b - b'0' + 52),
             b'+' => Ok(62),
             b'/' => Ok(63),
-            _ => Err(()),
+            _ => Err(false),
         }
     }
-
-    let mut out = [0u8; 32];
-    let mut o = 0usize;
+    // Accumulate nonzero bit OR without materializing raw 32-byte key material on the stack.
+    let mut nonzero = 0u8;
     for chunk_idx in 0..10 {
         let i = chunk_idx * 4;
         let a = val(raw[i])?;
         let b = val(raw[i + 1])?;
         let c = val(raw[i + 2])?;
         let d = val(raw[i + 3])?;
-        out[o] = (a << 2) | (b >> 4);
-        out[o + 1] = (b << 4) | (c >> 2);
-        out[o + 2] = (c << 6) | d;
-        o += 3;
+        nonzero |= (a << 2) | (b >> 4);
+        nonzero |= (b << 4) | (c >> 2);
+        nonzero |= (c << 6) | d;
     }
-
     let a = val(raw[40])?;
     let b = val(raw[41])?;
     let c = val(raw[42])?;
     if (c & 0b11) != 0 {
-        return Err(());
+        return Err(false);
     }
-    out[30] = (a << 2) | (b >> 4);
-    out[31] = (b << 4) | (c >> 2);
-    Ok(out)
+    nonzero |= (a << 2) | (b >> 4);
+    nonzero |= (b << 4) | (c >> 2);
+    if nonzero == 0 { Err(true) } else { Ok(()) }
 }
 
-fn read_bounded_utf8(path: &Path, size_err: &str, read_err: &str) -> Result<String, String> {
+fn validate_wg_key(raw: &str, field_name: &str) -> Result<(), String> {
+    match check_wg_key_in_place(raw) {
+        Ok(()) => Ok(()),
+        Err(true) => Err(format!("Chave WireGuard nula em {field_name}.")),
+        Err(false) => Err(format!("Chave WireGuard invalida em {field_name}.")),
+    }
+}
+
+fn read_bounded_utf8(
+    path: &Path,
+    size_err: &str,
+    read_err: &str,
+) -> Result<Zeroizing<String>, String> {
     let file = fs::File::open(path).map_err(|_| read_err.to_owned())?;
     let meta = file.metadata().map_err(|_| read_err.to_owned())?;
     if !meta.is_file() {
@@ -671,7 +847,9 @@ fn read_bounded_utf8(path: &Path, size_err: &str, read_err: &str) -> Result<Stri
     if meta.len() > MAX_CONF_BYTES {
         return Err(size_err.to_owned());
     }
-    let mut text = String::with_capacity((meta.len() as usize).min(MAX_CONF_BYTES as usize));
+    let mut text = Zeroizing::new(String::with_capacity(
+        (meta.len() as usize).min(MAX_CONF_BYTES as usize),
+    ));
     file.take(MAX_CONF_BYTES + 1)
         .read_to_string(&mut text)
         .map_err(|_| read_err.to_owned())?;
@@ -706,12 +884,18 @@ pub fn import_profile_file_parsed(
     let parsed = parse_wireguard_conf(&text)?;
 
     let profiles_dir = data_dir.join("profiles");
-    fs::create_dir_all(&profiles_dir)
-        .map_err(|e| format!("Falha ao preparar diretorio de perfis: {e}"))?;
     let dest = profiles_dir.join("active.conf");
     let tmp = crate::settings::unique_temp_path(&dest);
-    fs::write(&tmp, text.as_bytes())
-        .map_err(|e| format!("Falha ao gravar perfil WireGuard: {e}"))?;
+    if let Err(e) = fs::write(&tmp, text.as_bytes()) {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            fs::create_dir_all(&profiles_dir)
+                .map_err(|ce| format!("Falha ao preparar diretorio de perfis: {ce}"))?;
+            fs::write(&tmp, text.as_bytes())
+                .map_err(|we| format!("Falha ao gravar perfil WireGuard: {we}"))?;
+        } else {
+            return Err(format!("Falha ao gravar perfil WireGuard: {e}"));
+        }
+    }
     if let Err(e) = crate::settings::atomic_replace_file(&tmp, &dest) {
         let _ = fs::remove_file(&tmp);
         return Err(format!("Falha ao finalizar importacao do perfil: {e}"));
@@ -724,6 +908,20 @@ fn has_conf_ext_os(name: &std::ffi::OsStr) -> bool {
     bytes.len() > 5 && bytes[bytes.len() - 5..].eq_ignore_ascii_case(b".conf")
 }
 
+fn file_is_valid_conf(path: &Path, scratch: &mut Zeroizing<Vec<u8>>) -> bool {
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    scratch.clear();
+    if file.take(MAX_CONF_BYTES + 1).read_to_end(scratch).is_err() {
+        return false;
+    }
+    if scratch.len() as u64 > MAX_CONF_BYTES {
+        return false;
+    }
+    std::str::from_utf8(scratch).is_ok_and(is_valid_wireguard_conf)
+}
+
 pub fn discover_download_confs() -> Vec<PathBuf> {
     let Some(home) = std::env::var_os("USERPROFILE") else {
         return Vec::new();
@@ -733,10 +931,17 @@ pub fn discover_download_confs() -> Vec<PathBuf> {
 }
 
 pub fn discover_confs_in(dir: &Path) -> Vec<PathBuf> {
+    discover_confs_in_limited(dir, 48)
+}
+
+pub fn discover_confs_in_limited(dir: &Path, limit: usize) -> Vec<PathBuf> {
+    if limit == 0 {
+        return Vec::new();
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut found = Vec::new();
+    let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name();
         if !has_conf_ext_os(&name) {
@@ -748,10 +953,17 @@ pub fn discover_confs_in(dir: &Path) -> Vec<PathBuf> {
         if !meta.is_file() || meta.len() > MAX_CONF_BYTES {
             continue;
         }
-        let path = entry.path();
-        if load_profile_file(&path).is_ok() {
+        let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        candidates.push((modified, entry.path()));
+    }
+    candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+    let mut found = Vec::with_capacity(limit.min(candidates.len()));
+    let mut scratch = Zeroizing::new(Vec::with_capacity(4096));
+    for (_, path) in candidates {
+        if file_is_valid_conf(&path, &mut scratch) {
             found.push(path);
-            if found.len() >= 48 {
+            if found.len() >= limit {
                 break;
             }
         }
@@ -792,10 +1004,11 @@ pub fn find_newest_valid_conf_in(dir: &Path, since_unix_ms: u64) -> Option<PathB
     }
 
     candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let mut scratch = Zeroizing::new(Vec::with_capacity(4096));
     candidates
         .into_iter()
         .map(|(_, path)| path)
-        .find(|path| load_profile_file(path).is_ok())
+        .find(|path| file_is_valid_conf(path, &mut scratch))
 }
 
 #[cfg(test)]
@@ -1017,5 +1230,55 @@ mod tests {
         assert!(import_profile_file(&huge_path, &base).is_err());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn zero_alloc_validator_matches_full_parser() {
+        let cases = [
+            format!(
+                "# Server: US-FREE#1\n[Interface]\nPrivateKey = {SAMPLE_PRIV}\nAddress = 10.2.0.2/32\nMTU = 1420\nDNS = 10.2.0.1\n\n[Peer]\nPublicKey = {SAMPLE_PUB}\nPresharedKey = {SAMPLE_PSK}\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = 185.159.157.2:51820\nPersistentKeepalive = 25\n"
+            ),
+            format!(
+                "[Interface]\nPrivateKey = {SAMPLE_PRIV}\nAddress = 10.2.0.2/32, fd00::2/128\n[Peer]\nPublicKey = {SAMPLE_PUB}\nAllowedIPs = 0.0.0.0/0\nEndpoint = [2001:db8::1]:51820\n"
+            ),
+            format!(
+                "; semicolon comment\n[interface]\nprivatekey={SAMPLE_PRIV}\naddress=10.2.0.2/32\n[peer]\npublickey={SAMPLE_PUB}\nallowedips=0.0.0.0/0\nendpoint=example.com:51820\n"
+            ),
+            // Missing required fields
+            format!(
+                "[Interface]\nAddress = 10.2.0.2/32\n[Peer]\nPublicKey = {SAMPLE_PUB}\nAllowedIPs = 0.0.0.0/0\nEndpoint = 185.159.157.2:51820\n"
+            ),
+            format!(
+                "[Interface]\nPrivateKey = {SAMPLE_PRIV}\n[Peer]\nPublicKey = {SAMPLE_PUB}\nAllowedIPs = 0.0.0.0/0\nEndpoint = 185.159.157.2:51820\n"
+            ),
+            format!(
+                "[Interface]\nPrivateKey = {SAMPLE_PRIV}\nAddress = 10.2.0.2/32\n[Peer]\nAllowedIPs = 0.0.0.0/0\nEndpoint = 185.159.157.2:51820\n"
+            ),
+            format!(
+                "[Interface]\nPrivateKey = {SAMPLE_PRIV}\nAddress = 10.2.0.2/32\n[Peer]\nPublicKey = {SAMPLE_PUB}\nAllowedIPs = 0.0.0.0/0\n"
+            ),
+            // Invalid keys & endpoint & section
+            "[Interface]\nPrivateKey = shortkey\nAddress = 10.2.0.2/32\n[Peer]\nPublicKey = shortkey\nAllowedIPs = 0.0.0.0/0\nEndpoint = 185.159.157.2:51820\n".to_owned(),
+            format!(
+                "[Interface]\nPrivateKey = {SAMPLE_PRIV}\nAddress = 10.2.0.2/32\n[Peer]\nPublicKey = {SAMPLE_PUB}\nAllowedIPs = 0.0.0.0/0\nEndpoint = 185.159.157.2:0\n"
+            ),
+            format!(
+                "[Interface]\nPrivateKey = {SAMPLE_PRIV}\nAddress = 10.2.0.2/32\n[Peer]\nPublicKey = {SAMPLE_PUB}\nAllowedIPs = 0.0.0.0/0\nEndpoint = notaport\n"
+            ),
+            format!(
+                "[Interface]\nPrivateKey = {SAMPLE_PRIV}\nAddress = 10.2.0.2/32\n[Unknown]\nFoo = Bar\n[Peer]\nPublicKey = {SAMPLE_PUB}\nAllowedIPs = 0.0.0.0/0\nEndpoint = 185.159.157.2:51820\n"
+            ),
+            String::new(),
+            "not a wireguard config".to_owned(),
+        ];
+
+        for (idx, raw) in cases.iter().enumerate() {
+            let full_ok = parse_wireguard_conf(raw).is_ok();
+            let fast_ok = is_valid_wireguard_conf(raw);
+            assert_eq!(
+                fast_ok, full_ok,
+                "case {idx} mismatch: fast={fast_ok}, full={full_ok}, raw={raw:?}"
+            );
+        }
     }
 }

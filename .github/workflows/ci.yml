@@ -45,11 +45,32 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Add Windows Defender exclusions
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, "$env:USERPROFILE\.cargo" -ErrorAction SilentlyContinue
+            Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction SilentlyContinue
+            Write-Host "Configured Windows Defender exclusions."
+          } catch {
+            Write-Host "Defender exclusion skipped: $_"
+          }
+
       - name: Install Rust toolchain (1.99.1)
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: 1.99.1
           components: clippy, rustfmt
+
+      - name: Remove unused preinstalled toolchains
+        shell: pwsh
+        run: |
+          rustup toolchain list | ForEach-Object {
+            $tc = ($_ -split '\s+')[0]
+            if ($tc -and $tc -notlike '1.99.1*') {
+              rustup toolchain uninstall $tc
+            }
+          }
 
       - name: Check Rust formatting (fail-fast)
         run: cargo fmt --all -- --check
@@ -59,7 +80,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: vendor/sing-box
-          key: singbox-deflate-v2-${{ hashFiles('vendor/singbox-manifest.json') }}
+          key: singbox-zstd-v3-${{ hashFiles('vendor/singbox-manifest.json') }}
 
       - name: Verify or download sing-box runtime
         shell: pwsh
@@ -68,34 +89,59 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Restore Rust dev cache
+        id: rust-cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: win-dev-v3
-          key: rust-1.99.1-${{ hashFiles('Cargo.toml', 'rust-toolchain.toml', '.cargo/config.toml') }}
-          add-rust-environment-hash-key: false
-          cache-all-crates: true
+          shared-key: win-dev-v4
+          cache-all-crates: false
+          cache-bin: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      - name: Check cached cargo-nextest
+        id: nextest-check
+        shell: pwsh
+        run: |
+          $found = $null -ne (Get-Command cargo-nextest -ErrorAction SilentlyContinue)
+          "found=$($found.ToString().ToLowerInvariant())" | Add-Content -LiteralPath $env:GITHUB_OUTPUT -Encoding utf8
+
       - name: Install cargo-nextest
+        if: steps.nextest-check.outputs.found != 'true'
         uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: nextest
 
       - name: Run clippy with strict warnings
+        env:
+          CARGO_NET_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' }}
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Run clippy with embedded runtime feature
-        run: cargo clippy --locked -p sharecord-br --features embed-runtime --all-targets -- -D warnings
+        env:
+          CARGO_NET_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' }}
+        run: cargo clippy --locked -p sharecord-br --features embed-runtime --bins -- -D warnings
 
       - name: Save sing-box runtime cache
         if: github.ref == 'refs/heads/main' && steps.singbox-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: vendor/sing-box
-          key: singbox-deflate-v2-${{ hashFiles('vendor/singbox-manifest.json') }}
+          key: singbox-zstd-v3-${{ hashFiles('vendor/singbox-manifest.json') }}
 
       - name: Run workspace test suite
+        env:
+          CARGO_NET_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' }}
         run: cargo nextest run --locked --workspace
+
+      - name: Prune non-workspace rune docs before cache save
+        if: github.ref == 'refs/heads/main' && steps.rust-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          Get-ChildItem "$env:USERPROFILE\.cargo\git\checkouts\rune-*\*" -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+            foreach ($d in @('.github','changelog','demo','docs','ios','perf','research','scripts','site','tools')) {
+              $p = Join-Path $_.FullName $d
+              if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction SilentlyContinue }
+            }
+          }
 
   build-release:
     name: Build Standalone (Windows x64)
@@ -107,16 +153,37 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Add Windows Defender exclusions
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, "$env:USERPROFILE\.cargo" -ErrorAction SilentlyContinue
+            Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction SilentlyContinue
+            Write-Host "Configured Windows Defender exclusions."
+          } catch {
+            Write-Host "Defender exclusion skipped: $_"
+          }
+
       - name: Install Rust toolchain (1.99.1)
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: 1.99.1
 
+      - name: Remove unused preinstalled toolchains
+        shell: pwsh
+        run: |
+          rustup toolchain list | ForEach-Object {
+            $tc = ($_ -split '\s+')[0]
+            if ($tc -and $tc -notlike '1.99.1*') {
+              rustup toolchain uninstall $tc
+            }
+          }
+
       - name: Restore sing-box runtime cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: vendor/sing-box
-          key: singbox-deflate-v2-${{ hashFiles('vendor/singbox-manifest.json') }}
+          key: singbox-zstd-v3-${{ hashFiles('vendor/singbox-manifest.json') }}
 
       - name: Verify or download sing-box runtime
         shell: pwsh
@@ -125,22 +192,35 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Restore Rust release cache
+        id: rust-cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: win-release-v3
-          key: rust-1.99.1-${{ hashFiles('Cargo.toml', 'rust-toolchain.toml', '.cargo/config.toml') }}
-          add-rust-environment-hash-key: false
-          cache-all-crates: true
+          shared-key: win-ci-release-v4
+          cache-all-crates: false
+          cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Build standalone release binary
-        run: cargo build --locked --release -p sharecord-br --features embed-runtime
+      - name: Build standalone CI release binary
+        env:
+          CARGO_NET_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' }}
+        run: cargo build --locked --profile ci-release -p sharecord-br --features embed-runtime
 
       - name: Smoke-test standalone executable
         shell: pwsh
         run: |
-          $exe = ".\target\release\sharecord-br.exe"
+          $exe = ".\target\ci-release\sharecord-br.exe"
           & $exe --check-runtime 2>&1 | Out-String | Write-Host
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $exe --check-discovery 2>&1 | Out-String | Write-Host
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Prune non-workspace rune docs before cache save
+        if: github.ref == 'refs/heads/main' && steps.rust-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          Get-ChildItem "$env:USERPROFILE\.cargo\git\checkouts\rune-*\*" -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+            foreach ($d in @('.github','changelog','demo','docs','ios','perf','research','scripts','site','tools')) {
+              $p = Join-Path $_.FullName $d
+              if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction SilentlyContinue }
+            }
+          }

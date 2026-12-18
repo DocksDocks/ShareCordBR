@@ -1,8 +1,6 @@
 use std::path::PathBuf;
 
 fn embed_singbox_runtime() {
-    use flate2::Compression;
-    use flate2::write::DeflateEncoder;
     use std::fs::{self, File};
     use std::io::{self, BufReader, BufWriter, Write};
 
@@ -31,44 +29,52 @@ fn embed_singbox_runtime() {
     }
 
     let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
-    let out_deflate = out_dir.join("sing-box.exe.deflate");
-    let cached_deflate = singbox_dir.join("sing-box.exe.deflate");
-    let cached_manifest = singbox_dir.join(".deflate-manifest.json");
+    let out_zstd = out_dir.join("sing-box.exe.zst");
+    let cached_zstd = singbox_dir.join("sing-box.exe.zst");
+    let cached_manifest = singbox_dir.join(".zstd-manifest.json");
     let manifest_bytes = fs::read(&singbox_manifest).expect("read singbox-manifest.json");
-    let expected_stamp = [b"deflate-best-v2\n".as_slice(), manifest_bytes.as_slice()].concat();
+    let expected_stamp = [b"zstd-22-v3\n".as_slice(), manifest_bytes.as_slice()].concat();
 
-    let cache_hit = cached_deflate.is_file()
+    let link_or_copy = |src: &std::path::Path, dst: &std::path::Path| -> io::Result<()> {
+        if dst.exists() {
+            let _ = fs::remove_file(dst);
+        }
+        fs::hard_link(src, dst).or_else(|_| fs::copy(src, dst).map(|_| ()))
+    };
+
+    let cache_hit = cached_zstd.is_file()
         && fs::read(&cached_manifest).ok().as_deref() == Some(expected_stamp.as_slice());
 
     if cache_hit {
-        fs::copy(&cached_deflate, &out_deflate).expect("copy cached sing-box.exe.deflate");
+        link_or_copy(&cached_zstd, &out_zstd).expect("link cached sing-box.exe.zst");
     } else {
-        let tmp_deflate =
-            singbox_dir.join(format!("sing-box-{}.exe.deflate.tmp", std::process::id()));
+        let tmp_zstd = singbox_dir.join(format!("sing-box-{}.exe.zst.tmp", std::process::id()));
         let compress_to = |dest: &std::path::Path| -> io::Result<()> {
-            let mut reader = BufReader::new(File::open(&singbox_exe)?);
+            let mut reader = BufReader::with_capacity(512 * 1024, File::open(&singbox_exe)?);
             let out_file = File::create(dest)?;
-            let mut encoder = DeflateEncoder::new(BufWriter::new(out_file), Compression::best());
+            let mut encoder = zstd::stream::write::Encoder::new(
+                BufWriter::with_capacity(512 * 1024, out_file),
+                22,
+            )?;
             io::copy(&mut reader, &mut encoder)?;
             let mut writer = encoder.finish()?;
             writer.flush()
         };
 
-        if compress_to(&tmp_deflate).is_ok() {
-            if cached_deflate.exists() {
-                let _ = fs::remove_file(&cached_deflate);
+        if compress_to(&tmp_zstd).is_ok() {
+            if cached_zstd.exists() {
+                let _ = fs::remove_file(&cached_zstd);
             }
-            if fs::rename(&tmp_deflate, &cached_deflate).is_ok() {
+            if fs::rename(&tmp_zstd, &cached_zstd).is_ok() {
                 let _ = fs::write(&cached_manifest, &expected_stamp);
-                fs::copy(&cached_deflate, &out_deflate)
-                    .expect("copy newly cached sing-box.exe.deflate");
+                link_or_copy(&cached_zstd, &out_zstd).expect("link newly cached sing-box.exe.zst");
             } else {
-                let _ = fs::remove_file(&tmp_deflate);
-                compress_to(&out_deflate).expect("compress sing-box.exe to OUT_DIR");
+                let _ = fs::remove_file(&tmp_zstd);
+                compress_to(&out_zstd).expect("compress sing-box.exe to OUT_DIR");
             }
         } else {
-            let _ = fs::remove_file(&tmp_deflate);
-            compress_to(&out_deflate).expect("compress sing-box.exe to OUT_DIR");
+            let _ = fs::remove_file(&tmp_zstd);
+            compress_to(&out_zstd).expect("compress sing-box.exe to OUT_DIR");
         }
     }
 
@@ -79,7 +85,6 @@ fn embed_singbox_runtime() {
 
 fn main() {
     println!("cargo:rerun-if-changed=assets/sharecord-br.ico");
-    println!("cargo:rerun-if-changed=assets/icon-256.png");
 
     if std::env::var_os("CARGO_FEATURE_EMBED_RUNTIME").is_some() {
         embed_singbox_runtime();
@@ -92,6 +97,13 @@ fn main() {
         res.set("FileDescription", "ShareCordBR");
         if let Err(err) = res.compile() {
             panic!("Failed to compile Windows icon/version resources: {err}");
+        }
+        if std::env::var_os("CARGO_CFG_TARGET_ENV").as_deref() == Some("msvc".as_ref()) {
+            println!("cargo:rustc-link-arg-bin=sharecord-br=delayimp.lib");
+            println!("cargo:rustc-link-arg-bin=sharecord-br=/DELAYLOAD:winhttp.dll");
+            println!("cargo:rustc-link-arg-bin=sharecord-br=/DELAYLOAD:crypt32.dll");
+            println!("cargo:rustc-link-arg-bin=sharecord-br=/DELAYLOAD:uiautomationcore.dll");
+            println!("cargo:rustc-link-arg-bin=sharecord-br=/IGNORE:4199");
         }
     }
 }

@@ -440,6 +440,17 @@ pub fn discover_installations(
     discover_installations_with_running(local_app_data, custom_phoenix_exe, &running)
 }
 
+/// Discovers installed Discord clients and stops matching processes in a single enumeration pass.
+pub fn discover_and_stop_selected(
+    local_app_data: &Path,
+    custom_phoenix_exe: Option<&Path>,
+    mode: TargetMode,
+) -> (Vec<DiscordInstallation>, Vec<PathBuf>) {
+    let installs = discover_installations(local_app_data, custom_phoenix_exe);
+    let relaunch = stop_selected_processes_with_cooldown(mode, &installs, 80);
+    (installs, relaunch)
+}
+
 pub fn collect_routing_targets(
     mode: TargetMode,
     installs: &[DiscordInstallation],
@@ -563,63 +574,218 @@ fn entry_exe_name(sz_exe_file: &[u16]) -> String {
 }
 
 #[cfg(windows)]
-fn enumerate_process_paths_filtered(
-    custom_exe_name: Option<&str>,
-    filter_names: bool,
-) -> Vec<PathBuf> {
+fn nt_list_processes() -> Option<Vec<(u32, u32, String)>> {
+    use core::ffi::c_void;
+    use std::sync::OnceLock;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct UnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: *mut u16,
+    }
+
+    #[repr(C)]
+    struct SystemProcessInfoHeader {
+        next_entry_offset: u32,
+        number_of_threads: u32,
+        working_set_private_size: i64,
+        hard_fault_count: u32,
+        number_of_threads_high_watermark: u32,
+        cycle_time: u64,
+        create_time: i64,
+        user_time: i64,
+        kernel_time: i64,
+        image_name: UnicodeString,
+        base_priority: i32,
+        unique_process_id: usize,
+        inherited_from_unique_process_id: usize,
+    }
+
+    type NtQueryFn = unsafe extern "system" fn(u32, *mut c_void, u32, *mut u32) -> i32;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(lpmodulename: *const u16) -> *mut c_void;
+        fn GetProcAddress(hmodule: *mut c_void, lpprocname: *const u8) -> *mut c_void;
+    }
+
+    static FN: OnceLock<Option<NtQueryFn>> = OnceLock::new();
+    let nt_query = (*FN.get_or_init(|| {
+        let name_w: [u16; 10] = [
+            b'n' as u16,
+            b't' as u16,
+            b'd' as u16,
+            b'l' as u16,
+            b'l' as u16,
+            b'.' as u16,
+            b'd' as u16,
+            b'l' as u16,
+            b'l' as u16,
+            0,
+        ];
+        let hmod = unsafe { GetModuleHandleW(name_w.as_ptr()) };
+        if hmod.is_null() {
+            return None;
+        }
+        let proc = unsafe { GetProcAddress(hmod, c"NtQuerySystemInformation".as_ptr().cast()) };
+        if proc.is_null() {
+            return None;
+        }
+        Some(unsafe { core::mem::transmute::<*mut c_void, NtQueryFn>(proc) })
+    }))?;
+
+    const SYSTEM_PROCESS_INFORMATION: u32 = 5;
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
+
+    let mut cap = 256 * 1024usize;
+    let mut buf: Vec<u8> = Vec::new();
+    for _ in 0..6 {
+        buf.resize(cap, 0);
+        let mut needed: u32 = 0;
+        let status = unsafe {
+            nt_query(
+                SYSTEM_PROCESS_INFORMATION,
+                buf.as_mut_ptr() as *mut c_void,
+                buf.len() as u32,
+                &mut needed,
+            )
+        };
+        if status >= 0 {
+            let mut out = Vec::with_capacity(256);
+            let mut offset = 0usize;
+            while offset + core::mem::size_of::<SystemProcessInfoHeader>() <= buf.len() {
+                let info =
+                    unsafe { &*(buf.as_ptr().add(offset) as *const SystemProcessInfoHeader) };
+                let pid = info.unique_process_id as u32;
+                let ppid = info.inherited_from_unique_process_id as u32;
+                if pid > 4 {
+                    let name = if !info.image_name.buffer.is_null() && info.image_name.length > 0 {
+                        let units = (info.image_name.length / 2) as usize;
+                        let slice =
+                            unsafe { core::slice::from_raw_parts(info.image_name.buffer, units) };
+                        String::from_utf16_lossy(slice)
+                    } else {
+                        String::new()
+                    };
+                    out.push((pid, ppid, name));
+                }
+                if info.next_entry_offset == 0 {
+                    break;
+                }
+                let next = offset.saturating_add(info.next_entry_offset as usize);
+                if next <= offset || next >= buf.len() {
+                    break;
+                }
+                offset = next;
+            }
+            return Some(out);
+        }
+        if status != STATUS_INFO_LENGTH_MISMATCH {
+            return None;
+        }
+        cap = (needed as usize)
+            .max(cap.saturating_mul(2))
+            .saturating_add(64 * 1024);
+        if cap > 16 * 1024 * 1024 {
+            return None;
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn toolhelp_list_processes() -> Vec<(u32, u32, String)> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
     };
-    use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
-    };
 
     let mut out = Vec::new();
-    // SAFETY: Win32 snapshot handle is checked against INVALID_HANDLE_VALUE and closed below.
     let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snap == INVALID_HANDLE_VALUE {
         return out;
     }
-
     let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
     entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-
     if unsafe { Process32FirstW(snap, &mut entry) } != 0 {
         loop {
-            let pid = entry.th32ProcessID;
-            if pid > 4 {
-                let wanted = if filter_names {
-                    let exe_name = entry_exe_name(&entry.szExeFile);
-                    is_discord_process_name(&exe_name, custom_exe_name)
-                } else {
-                    true
-                };
-                if wanted {
-                    let proc_handle =
-                        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-                    if !proc_handle.is_null() {
-                        let mut buf = [0u16; 1024];
-                        let mut len = buf.len() as u32;
-                        let ok = unsafe {
-                            QueryFullProcessImageNameW(proc_handle, 0, buf.as_mut_ptr(), &mut len)
-                        };
-                        unsafe { CloseHandle(proc_handle) };
-                        if ok != 0 && len > 0 {
-                            let s = String::from_utf16_lossy(&buf[..len as usize]);
-                            out.push(PathBuf::from(s));
-                        }
-                    }
-                }
+            if entry.th32ProcessID > 4 {
+                out.push((
+                    entry.th32ProcessID,
+                    entry.th32ParentProcessID,
+                    entry_exe_name(&entry.szExeFile),
+                ));
             }
             if unsafe { Process32NextW(snap, &mut entry) } == 0 {
                 break;
             }
         }
     }
-
     unsafe { CloseHandle(snap) };
+    out
+}
+
+#[cfg(windows)]
+fn list_processes() -> Vec<(u32, u32, String)> {
+    nt_list_processes().unwrap_or_else(toolhelp_list_processes)
+}
+
+#[cfg(windows)]
+fn enumerate_process_paths_filtered(
+    custom_exe_name: Option<&str>,
+    filter_names: bool,
+) -> Vec<PathBuf> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
+
+    let procs = list_processes();
+    let mut matched_pids = BTreeSet::new();
+    if filter_names {
+        for (pid, _, name) in &procs {
+            if is_discord_process_name(name, custom_exe_name) {
+                matched_pids.insert(*pid);
+            }
+        }
+        // Include transitive children whose parent is a matched Discord process (same name filter).
+        let mut added = true;
+        while added {
+            added = false;
+            for (pid, ppid, name) in &procs {
+                if !matched_pids.contains(pid)
+                    && matched_pids.contains(ppid)
+                    && is_discord_process_name(name, custom_exe_name)
+                {
+                    matched_pids.insert(*pid);
+                    added = true;
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for (pid, _, _) in procs {
+        if filter_names && !matched_pids.contains(&pid) {
+            continue;
+        }
+        let proc_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if !proc_handle.is_null() {
+            let mut buf = [0u16; 1024];
+            let mut len = buf.len() as u32;
+            let ok =
+                unsafe { QueryFullProcessImageNameW(proc_handle, 0, buf.as_mut_ptr(), &mut len) };
+            unsafe { CloseHandle(proc_handle) };
+            if ok != 0 && len > 0 {
+                out.push(PathBuf::from(String::from_utf16_lossy(
+                    &buf[..len as usize],
+                )));
+            }
+        }
+    }
     out
 }
 
@@ -677,11 +843,7 @@ pub fn stop_selected_processes_with_cooldown(
     installs: &[DiscordInstallation],
     cooldown_ms: u64,
 ) -> Vec<PathBuf> {
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
-        TH32CS_SNAPPROCESS,
-    };
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
     use windows_sys::Win32::System::Threading::{
         OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
         QueryFullProcessImageNameW, TerminateProcess, WaitForMultipleObjects,
@@ -693,66 +855,53 @@ pub fn stop_selected_processes_with_cooldown(
     }
 
     let dir_prefixes = build_dir_prefixes(&selected);
+    let custom_name = selected
+        .iter()
+        .find(|i| i.kind == DiscordKind::PhoenixCustom)
+        .and_then(|i| i.executable.file_name())
+        .and_then(|n| n.to_str());
 
     let mut to_relaunch = Vec::new();
     let mut seen_relaunch = BTreeSet::new();
-
-    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-    if snap == INVALID_HANDLE_VALUE {
-        return to_relaunch;
-    }
-
     let mut handles_to_wait = Vec::new();
-    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
-    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
     const SYNCHRONIZE: u32 = 0x0010_0000;
     const MAX_WAIT_HANDLES: usize = 64;
 
-    if unsafe { Process32FirstW(snap, &mut entry) } != 0 {
-        loop {
-            let pid = entry.th32ProcessID;
-            if pid > 4 {
-                // Stage 1: query-only handle avoids requesting PROCESS_TERMINATE on unrelated PIDs.
-                let query_handle =
-                    unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-                if !query_handle.is_null() {
-                    let mut buf = [0u16; 1024];
-                    let mut len = buf.len() as u32;
-                    let ok = unsafe {
-                        QueryFullProcessImageNameW(query_handle, 0, buf.as_mut_ptr(), &mut len)
+    // Single-pass NtQuerySystemInformation(5): only call OpenProcess on matching Discord names.
+    let procs = list_processes();
+    for (pid, _, name) in procs {
+        if !is_discord_process_name(&name, custom_name) {
+            continue;
+        }
+        let query_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if !query_handle.is_null() {
+            let mut buf = [0u16; 1024];
+            let mut len = buf.len() as u32;
+            let ok =
+                unsafe { QueryFullProcessImageNameW(query_handle, 0, buf.as_mut_ptr(), &mut len) };
+            unsafe { CloseHandle(query_handle) };
+            if ok != 0 && len > 0 {
+                let path = PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]));
+                if let Some(main_exe) = match_dir_prefix(&path, &dir_prefixes) {
+                    let main_key = normalized_path_key(main_exe);
+                    if seen_relaunch.insert(main_key) {
+                        to_relaunch.push(main_exe.clone());
+                    }
+                    let term_handle = unsafe {
+                        OpenProcess(
+                            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE,
+                            0,
+                            pid,
+                        )
                     };
-                    unsafe { CloseHandle(query_handle) };
-                    if ok != 0 && len > 0 {
-                        let path = PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]));
-                        if let Some(main_exe) = match_dir_prefix(&path, &dir_prefixes) {
-                            let main_key = normalized_path_key(main_exe);
-                            if seen_relaunch.insert(main_key) {
-                                to_relaunch.push(main_exe.clone());
-                            }
-                            // Stage 2: open matching Discord PID with TERMINATE | SYNCHRONIZE.
-                            let term_handle = unsafe {
-                                OpenProcess(
-                                    PROCESS_QUERY_LIMITED_INFORMATION
-                                        | PROCESS_TERMINATE
-                                        | SYNCHRONIZE,
-                                    0,
-                                    pid,
-                                )
-                            };
-                            if !term_handle.is_null() {
-                                unsafe { TerminateProcess(term_handle, 0) };
-                                handles_to_wait.push(term_handle);
-                            }
-                        }
+                    if !term_handle.is_null() {
+                        unsafe { TerminateProcess(term_handle, 0) };
+                        handles_to_wait.push(term_handle);
                     }
                 }
             }
-            if unsafe { Process32NextW(snap, &mut entry) } == 0 {
-                break;
-            }
         }
     }
-    unsafe { CloseHandle(snap) };
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2000);
     let mut any_wait_incomplete = false;

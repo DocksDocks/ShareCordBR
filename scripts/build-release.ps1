@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [switch]$AllowDirty,
-    [switch]$SkipTests
+    [switch]$SkipTests,
+    [switch]$Fast
 )
 
 $ErrorActionPreference = 'Stop'
@@ -92,7 +93,17 @@ try {
         }
     }
 
-    Invoke-CheckedCommand -Exe 'cargo' -Args @('build', '--locked', '--release', '-p', 'sharecord-br', '--features', 'embed-runtime') -Description 'Building standalone ShareCordBR.exe'
+    $ProfileArgs = if ($Fast) {
+        @('--profile', 'ci-release')
+    } else {
+        @('--release')
+    }
+    $BuildLabel = if ($Fast) {
+        'Building fast CI standalone ShareCordBR.exe'
+    } else {
+        'Building standalone ShareCordBR.exe'
+    }
+    Invoke-CheckedCommand -Exe 'cargo' -Args (@('build', '--locked') + $ProfileArgs + @('-p', 'sharecord-br', '--features', 'embed-runtime')) -Description $BuildLabel
 } finally {
     Pop-Location
 }
@@ -107,7 +118,8 @@ $TargetDir = if (-not [string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
     Join-Path $RepoRoot 'target'
 }
 
-$ExePath = Join-Path $TargetDir 'release\sharecord-br.exe'
+$ProfileDir = if ($Fast) { 'ci-release' } else { 'release' }
+$ExePath = Join-Path $TargetDir "$ProfileDir\sharecord-br.exe"
 if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) {
     throw "Required release executable missing: $ExePath"
 }

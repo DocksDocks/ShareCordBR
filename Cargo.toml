@@ -29,11 +29,22 @@ debug = false
 codegen-units = 32
 
 [profile.release]
-opt-level = "s"
-lto = "thin"
-codegen-units = 16
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
 strip = "symbols"
+
+[profile.release.package.sha2]
+opt-level = 3
+
+[profile.release.package.zstd-sys]
+opt-level = 3
 
 [profile.release.build-override]
 opt-level = 1
 debug = false
+
+[profile.ci-release]
+inherits = "release"
+lto = "off"
+codegen-units = 32

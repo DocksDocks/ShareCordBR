@@ -11,8 +11,8 @@ path = "src/main.rs"
 
 [features]
 default = []
-snap = ["rune/tooling"]
-embed-runtime = ["dep:flate2"]
+snap = ["rune/tooling", "rune/png"]
+embed-runtime = ["dep:zstd"]
 
 [dependencies]
 golive-core = { path = "../golive-core" }
@@ -23,17 +23,16 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "4ce0eb7800e05c5a57cb0
     "desktop-shell",
     "native-file-dialog",
     "text-full",
-    "embedded-sans",
     "cpu-boot",
     "partial-damage",
     "retained-paint",
     "text-edit",
     "uber-shaders",
-    "png",
 ] }
+serde = { version = "1", default-features = false }
 serde_json = "1"
 zeroize = "1"
-flate2 = { version = "1", optional = true }
+zstd = { version = "0.13", default-features = false, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.39"
@@ -43,6 +42,7 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Gdi",
     "Win32_System_Com",
     "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
     "Win32_UI_HiDpi",
     "Win32_UI_WindowsAndMessaging",
 ] }
@@ -53,7 +53,7 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "4ce0eb7800e05c5a57cb0
 ] }
 
 [build-dependencies]
-flate2 = "1"
+zstd = { version = "0.13", default-features = false }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

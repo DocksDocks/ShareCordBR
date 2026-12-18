@@ -1,35 +1,45 @@
 use crate::discord::{DiscordInstallation, TargetMode, collect_routing_targets};
 use crate::log_watcher::{DualLogTailer, StreamSplitter};
-use crate::route_table::{AdapterStats, RouteController, query_adapter_stats};
+use crate::route_table::{AdapterStats, RouteController, query_adapter_stats, query_uplink_mtu};
 use crate::routes::{
-    IpPrefix, RoutingMode, exclude_peer_ip, full_mode_prefixes, is_public_routable,
-    resolve_discord_hosts, split_base_prefixes,
+    IpPrefix, RoutingMode, exclude_peer_ip, extend_excluding_peer_ip, full_mode_prefixes,
+    invalidate_dns_cache, resolve_discord_hosts_cached_for, resolve_single_host_bounded_v4_first,
+    split_base_prefixes,
 };
 use crate::settings::{SingBoxAssets, atomic_replace_file, unique_temp_path};
 use crate::singbox::{
-    TUN_INTERFACE_NAME, build_singbox_config, validate_config_with_singbox, verify_singbox_binary,
+    TUN_INTERFACE_NAME, build_singbox_config, serialize_singbox_config_bytes,
+    validate_config_bytes_with_singbox, verify_and_lock_singbox, verify_singbox_binary,
 };
 use crate::wireguard::WireGuardConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::fs;
-use std::io::{BufRead, BufReader, Write};
-use std::net::{IpAddr, TcpStream, ToSocketAddrs, UdpSocket};
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use zeroize::Zeroizing;
 
 const STDERR_RING_CAP: usize = 24;
 const STDERR_LINE_MAX_CHARS: usize = 240;
-const READY_POLL_MS: &[u64] = &[20, 35, 60, 100, 150];
+const STDERR_READ_CAP_BYTES: usize = 4096;
+const PEER_DNS_TTL: Duration = Duration::from_secs(60);
+const DEFAULT_PEER_DNS_TIMEOUT: Duration = Duration::from_millis(1500);
+const DIAG_DNS_TIMEOUT: Duration = Duration::from_millis(2000);
+
+static RUN_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonStatus {
     pub active: bool,
     pub pid: u32,
+    #[serde(default)]
+    pub run_id: String,
     pub mode: String,
     pub active_stream_routes: usize,
     #[serde(default)]
@@ -46,6 +56,11 @@ fn unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
+fn next_run_id(started_ms: u64) -> String {
+    let seq = RUN_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{started_ms}-{seq}", std::process::id())
+}
+
 pub fn runtime_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("runtime")
 }
@@ -58,71 +73,38 @@ pub fn stop_signal_path(data_dir: &Path) -> PathBuf {
     runtime_dir(data_dir).join("stop.signal")
 }
 
+pub fn stop_run_signal_path(data_dir: &Path, run_id: &str) -> PathBuf {
+    if run_id.is_empty() {
+        stop_signal_path(data_dir)
+    } else {
+        runtime_dir(data_dir).join(format!("stop.{run_id}.signal"))
+    }
+}
+
 pub fn runtime_config_path(data_dir: &Path) -> PathBuf {
     runtime_dir(data_dir).join("sing-box.json")
+}
+
+pub fn runtime_run_config_path(data_dir: &Path, run_id: &str) -> PathBuf {
+    if run_id.is_empty() {
+        runtime_config_path(data_dir)
+    } else {
+        runtime_dir(data_dir).join(format!("sing-box.{run_id}.json"))
+    }
 }
 
 pub fn runtime_routes_path(data_dir: &Path) -> PathBuf {
     runtime_dir(data_dir).join("daemon-routes.json")
 }
 
-#[derive(Serialize, Deserialize)]
-struct PrecomputedRoutes {
-    base_split_routes: Vec<String>,
-    full_static_prefixes: Vec<String>,
-    peer_ip: Option<IpAddr>,
-}
-
-fn save_precomputed_routes(
-    data_dir: &Path,
-    base_split_routes: &[IpPrefix],
-    full_static_prefixes: &[IpPrefix],
-    peer_ip: Option<IpAddr>,
-) {
-    let payload = PrecomputedRoutes {
-        base_split_routes: base_split_routes
-            .iter()
-            .map(|p| p.to_cidr_string())
-            .collect(),
-        full_static_prefixes: full_static_prefixes
-            .iter()
-            .map(|p| p.to_cidr_string())
-            .collect(),
-        peer_ip,
-    };
-    if let Ok(bytes) = serde_json::to_vec(&payload) {
-        let path = runtime_routes_path(data_dir);
-        let tmp = unique_temp_path(&path);
-        if fs::write(&tmp, &bytes).is_ok() {
-            let _ = atomic_replace_file(&tmp, &path);
-        }
-    }
-}
-
-fn load_and_remove_precomputed_routes(
-    data_dir: &Path,
-) -> Option<(Vec<IpPrefix>, Vec<IpPrefix>, Option<IpAddr>)> {
-    let path = runtime_routes_path(data_dir);
-    let raw = fs::read(&path).ok()?;
-    let _ = fs::remove_file(&path);
-    let parsed: PrecomputedRoutes = serde_json::from_slice(&raw).ok()?;
-    let base = parsed
-        .base_split_routes
-        .iter()
-        .filter_map(|s| IpPrefix::parse(s).ok())
-        .collect();
-    let full = parsed
-        .full_static_prefixes
-        .iter()
-        .filter_map(|s| IpPrefix::parse(s).ok())
-        .collect();
-    Some((base, full, parsed.peer_ip))
-}
-
 fn scrub_and_remove_file(path: &Path) {
-    if let Ok(mut file) = fs::OpenOptions::new().write(true).open(path)
-        && let Ok(meta) = file.metadata()
-    {
+    let Ok(mut file) = fs::OpenOptions::new().read(true).write(true).open(path) else {
+        if let Err(e) = fs::remove_file(path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {}
+        return;
+    };
+    if let Ok(meta) = file.metadata() {
         let mut remaining = meta.len().min(256 * 1024) as usize;
         let zeros = [0u8; 4096];
         while remaining > 0 {
@@ -133,50 +115,121 @@ fn scrub_and_remove_file(path: &Path) {
             remaining -= chunk;
         }
     }
+    drop(file);
     let _ = fs::remove_file(path);
+}
+
+fn read_and_scrub_file(path: &Path) -> std::io::Result<Zeroizing<Vec<u8>>> {
+    let mut file = match fs::OpenOptions::new().read(true).write(true).open(path) {
+        Ok(f) => f,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                let _ = fs::remove_file(path);
+            }
+            return Err(e);
+        }
+    };
+    let mut bytes = Zeroizing::new(Vec::with_capacity(4096));
+    let read_res = file.read_to_end(&mut bytes);
+    let scrub_len = bytes.len().min(256 * 1024);
+    if scrub_len > 0 && file.seek(SeekFrom::Start(0)).is_ok() {
+        let zeros = [0u8; 4096];
+        let mut remaining = scrub_len;
+        while remaining > 0 {
+            let chunk = remaining.min(zeros.len());
+            if file.write_all(&zeros[..chunk]).is_err() {
+                break;
+            }
+            remaining -= chunk;
+        }
+    }
+    drop(file);
+    let _ = fs::remove_file(path);
+    read_res?;
+    Ok(bytes)
+}
+
+/// Cleans stale runtime files assuming caller already verified no daemon is active.
+pub fn cleanup_stale_runtime_unchecked(data_dir: &Path) {
+    let rt = runtime_dir(data_dir);
+    if let Ok(entries) = fs::read_dir(&rt) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if (s.starts_with("sing-box") && s.ends_with(".json"))
+                || (s.starts_with("daemon-routes") && s.ends_with(".json"))
+                || (s.starts_with("stop") && s.ends_with(".signal"))
+            {
+                let p = entry.path();
+                if s.starts_with("sing-box") {
+                    scrub_and_remove_file(&p);
+                } else {
+                    let _ = fs::remove_file(&p);
+                }
+            }
+        }
+    }
 }
 
 pub fn cleanup_stale_runtime(data_dir: &Path) {
     if !read_daemon_status(data_dir).is_some_and(|s| s.active) {
-        scrub_and_remove_file(&runtime_config_path(data_dir));
-        let _ = fs::remove_file(runtime_routes_path(data_dir));
-        let _ = fs::remove_file(stop_signal_path(data_dir));
+        cleanup_stale_runtime_unchecked(data_dir);
     }
 }
 
 pub fn read_daemon_status(data_dir: &Path) -> Option<DaemonStatus> {
-    let raw = fs::read_to_string(status_file_path(data_dir)).ok()?;
-    let mut status: DaemonStatus = serde_json::from_str(&raw).ok()?;
-    if status.active && !is_process_alive(status.pid) {
+    let raw = fs::read(status_file_path(data_dir)).ok()?;
+    let mut status: DaemonStatus = serde_json::from_slice(&raw).ok()?;
+    if status.active && !is_daemon_process_alive(status.pid, &status.run_id) {
         status.active = false;
     }
     Some(status)
 }
 
-fn write_daemon_status(data_dir: &Path, status: &DaemonStatus) {
-    let path = status_file_path(data_dir);
-    let tmp = unique_temp_path(&path);
-    let Ok(bytes) = serde_json::to_vec(status) else {
-        return;
-    };
-    if let Err(e) = fs::write(&tmp, &bytes) {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            let _ = fs::create_dir_all(runtime_dir(data_dir));
-            if fs::write(&tmp, &bytes).is_err() {
-                return;
-            }
-        } else {
-            return;
+struct StatusWriter {
+    dir: PathBuf,
+    status_path: PathBuf,
+    buf: Vec<u8>,
+}
+
+impl StatusWriter {
+    fn new(data_dir: &Path) -> Self {
+        let dir = runtime_dir(data_dir);
+        let status_path = dir.join("daemon-status.json");
+        Self {
+            dir,
+            status_path,
+            buf: Vec::with_capacity(256),
         }
     }
-    if atomic_replace_file(&tmp, &path).is_err() {
-        let _ = fs::remove_file(&tmp);
+
+    fn write(&mut self, status: &DaemonStatus) {
+        self.buf.clear();
+        if serde_json::to_writer(&mut self.buf, status).is_err() {
+            return;
+        }
+        let tmp = unique_temp_path(&self.status_path);
+        if let Err(e) = fs::write(&tmp, &self.buf) {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                let _ = fs::create_dir_all(&self.dir);
+                if fs::write(&tmp, &self.buf).is_err() {
+                    return;
+                }
+            } else {
+                return;
+            }
+        }
+        if atomic_replace_file(&tmp, &self.status_path).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_status(
     active: bool,
     pid: u32,
+    run_id: String,
     mode: String,
     active_stream_routes: usize,
     extra_media_routes: usize,
@@ -186,6 +239,7 @@ fn make_status(
     DaemonStatus {
         active,
         pid,
+        run_id,
         mode,
         active_stream_routes,
         extra_media_routes,
@@ -229,7 +283,7 @@ pub fn is_elevated() -> bool {
 }
 
 #[cfg(windows)]
-fn is_process_alive(pid: u32) -> bool {
+pub fn is_process_alive(pid: u32) -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
     use windows_sys::Win32::System::Threading::{
         GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -249,19 +303,625 @@ fn is_process_alive(pid: u32) -> bool {
 }
 
 #[cfg(not(windows))]
-fn is_process_alive(_pid: u32) -> bool {
+pub fn is_process_alive(_pid: u32) -> bool {
     false
 }
 
-pub fn resolve_peer_ip(host: &str, port: u16) -> Option<IpAddr> {
+/// Checks if the elevated tunnel daemon PID is alive, handling Standard-User over-the-shoulder
+/// UAC (`ERROR_ACCESS_DENIED`) safely by confirming the `ShareCordBR` adapter still exists so a
+/// recycled system PID after a crash never causes a false positive.
+#[cfg(windows)]
+pub fn is_daemon_process_alive(pid: u32, _run_id: &str) -> bool {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ACCESS_DENIED, GetLastError, STILL_ACTIVE,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    if pid == 0 {
+        return false;
+    }
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        let err = unsafe { GetLastError() };
+        return err == ERROR_ACCESS_DENIED && query_adapter_stats(TUN_INTERFACE_NAME).is_some();
+    }
+    let mut code = 0u32;
+    let ok = unsafe { GetExitCodeProcess(handle, &mut code) };
+    unsafe { CloseHandle(handle) };
+    ok != 0 && code == STILL_ACTIVE as u32
+}
+
+#[cfg(not(windows))]
+pub fn is_daemon_process_alive(_pid: u32, _run_id: &str) -> bool {
+    false
+}
+
+#[cfg(windows)]
+mod win_ipc {
+    use core::ffi::c_void;
+    use std::path::Path;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, LocalFree,
+    };
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+        TokenUser,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY,
+        FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
+        FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        OPEN_EXISTING, ReadDirectoryChangesW,
+    };
+    use windows_sys::Win32::System::IO::OVERLAPPED;
+    use windows_sys::Win32::System::Threading::{
+        CreateEventW, CreateMutexW, GetCurrentProcess, OpenEventW, OpenProcessToken, SetEvent,
+    };
+
+    const EVENT_MODIFY_STATE: u32 = 0x0002;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+
+    fn wide_z(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(core::iter::once(0)).collect()
+    }
+
+    fn current_user_sid_string() -> Option<String> {
+        let mut token: HANDLE = core::ptr::null_mut();
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0
+            || token.is_null()
+        {
+            return None;
+        }
+        let mut needed: u32 = 0;
+        let _ =
+            unsafe { GetTokenInformation(token, TokenUser, core::ptr::null_mut(), 0, &mut needed) };
+        if needed == 0 || needed > 4096 {
+            unsafe { CloseHandle(token) };
+            return None;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                buf.as_mut_ptr().cast(),
+                needed,
+                &mut needed,
+            )
+        };
+        unsafe { CloseHandle(token) };
+        if ok == 0 {
+            return None;
+        }
+        let tu = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
+        let mut sid_str_ptr: *mut u16 = core::ptr::null_mut();
+        if unsafe { ConvertSidToStringSidW(tu.User.Sid, &mut sid_str_ptr) } == 0
+            || sid_str_ptr.is_null()
+        {
+            return None;
+        }
+        let mut len = 0usize;
+        while unsafe { *sid_str_ptr.add(len) } != 0 {
+            len += 1;
+        }
+        let slice = unsafe { core::slice::from_raw_parts(sid_str_ptr, len) };
+        let out = String::from_utf16_lossy(slice);
+        unsafe { LocalFree(sid_str_ptr as *mut c_void) };
+        Some(out)
+    }
+
+    struct SecurityDescGuard(PSECURITY_DESCRIPTOR);
+    impl Drop for SecurityDescGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { LocalFree(self.0) };
+            }
+        }
+    }
+
+    fn build_medium_integrity_sd() -> Option<SecurityDescGuard> {
+        // Grant Medium-integrity UI full access to signal/wait on High-integrity daemon events.
+        let sddl = if let Some(sid) = current_user_sid_string() {
+            format!("D:(A;;GA;;;{sid})(A;;GA;;;BA)S:(ML;;NW;;;ME)")
+        } else {
+            "D:(A;;GA;;;AU)(A;;GA;;;BA)S:(ML;;NW;;;ME)".to_owned()
+        };
+        let sddl_w = wide_z(&sddl);
+        let mut sd: PSECURITY_DESCRIPTOR = core::ptr::null_mut();
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl_w.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                core::ptr::null_mut(),
+            )
+        };
+        if ok == 0 || sd.is_null() {
+            None
+        } else {
+            Some(SecurityDescGuard(sd))
+        }
+    }
+
+    pub struct OwnedHandle(pub HANDLE);
+    unsafe impl Send for OwnedHandle {}
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CloseHandle(self.0) };
+                self.0 = core::ptr::null_mut();
+            }
+        }
+    }
+
+    pub fn create_shared_event(name: &str, manual_reset: bool) -> Option<OwnedHandle> {
+        let name_w = wide_z(name);
+        let sd_guard = build_medium_integrity_sd();
+        let mut sa = SECURITY_ATTRIBUTES {
+            nLength: core::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd_guard.as_ref().map_or(core::ptr::null_mut(), |g| g.0),
+            bInheritHandle: 0,
+        };
+        let sa_ptr = if sd_guard.is_some() {
+            &mut sa as *mut _
+        } else {
+            core::ptr::null_mut()
+        };
+        let h = unsafe { CreateEventW(sa_ptr, i32::from(manual_reset), 0, name_w.as_ptr()) };
+        if h.is_null() {
+            None
+        } else {
+            Some(OwnedHandle(h))
+        }
+    }
+
+    pub fn signal_named_event(name: &str) {
+        let name_w = wide_z(name);
+        let h = unsafe { OpenEventW(EVENT_MODIFY_STATE | SYNCHRONIZE, 0, name_w.as_ptr()) };
+        if !h.is_null() {
+            unsafe {
+                let _ = SetEvent(h);
+                CloseHandle(h);
+            }
+        }
+    }
+
+    pub fn try_acquire_daemon_mutex() -> Option<OwnedHandle> {
+        let name_w = wide_z(r"Local\ShareCordBR-TunnelDaemon");
+        let h = unsafe { CreateMutexW(core::ptr::null(), 0, name_w.as_ptr()) };
+        if h.is_null() {
+            return None;
+        }
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            unsafe { CloseHandle(h) };
+            return None;
+        }
+        Some(OwnedHandle(h))
+    }
+
+    pub struct DirWatcher {
+        dir_handle: OwnedHandle,
+        event: OwnedHandle,
+        ov: Box<OVERLAPPED>,
+        buf: Box<[u8; 4096]>,
+        pending: bool,
+    }
+
+    impl DirWatcher {
+        pub fn new(path: &Path) -> Option<Self> {
+            let path_w = wide_z(&path.to_string_lossy());
+            let dh = unsafe {
+                CreateFileW(
+                    path_w.as_ptr(),
+                    FILE_LIST_DIRECTORY,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    core::ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+                    core::ptr::null_mut(),
+                )
+            };
+            const INVALID: HANDLE = -1isize as HANDLE;
+            if dh.is_null() || dh == INVALID {
+                return None;
+            }
+            let ev = unsafe { CreateEventW(core::ptr::null(), 0, 0, core::ptr::null()) };
+            if ev.is_null() {
+                unsafe { CloseHandle(dh) };
+                return None;
+            }
+            let mut ov = Box::new(unsafe { core::mem::zeroed::<OVERLAPPED>() });
+            ov.hEvent = ev;
+            let mut watcher = Self {
+                dir_handle: OwnedHandle(dh),
+                event: OwnedHandle(ev),
+                ov,
+                buf: Box::new([0u8; 4096]),
+                pending: false,
+            };
+            watcher.rearm();
+            Some(watcher)
+        }
+
+        pub fn event_handle(&self) -> HANDLE {
+            self.event.0
+        }
+
+        pub fn rearm(&mut self) {
+            if self.pending {
+                return;
+            }
+            let mut bytes = 0u32;
+            let ok = unsafe {
+                ReadDirectoryChangesW(
+                    self.dir_handle.0,
+                    self.buf.as_mut_ptr().cast(),
+                    self.buf.len() as u32,
+                    1, // watch process-* subdirectories
+                    FILE_NOTIFY_CHANGE_FILE_NAME
+                        | FILE_NOTIFY_CHANGE_DIR_NAME
+                        | FILE_NOTIFY_CHANGE_SIZE
+                        | FILE_NOTIFY_CHANGE_LAST_WRITE,
+                    &mut bytes,
+                    &mut *self.ov,
+                    None,
+                )
+            };
+            self.pending = ok != 0;
+        }
+
+        pub fn mark_signaled(&mut self) {
+            self.pending = false;
+            self.rearm();
+        }
+    }
+
+    impl Drop for DirWatcher {
+        fn drop(&mut self) {
+            if self.pending {
+                use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult};
+                let _ = unsafe { CancelIoEx(self.dir_handle.0, &*self.ov) };
+                let mut transferred = 0u32;
+                let _ = unsafe {
+                    GetOverlappedResult(self.dir_handle.0, &*self.ov, &mut transferred, 1)
+                };
+                self.pending = false;
+            }
+        }
+    }
+
+    pub fn stop_event_name_for_run(run_id: &str) -> String {
+        format!(r"Local\ShareCordBR-Stop-{run_id}")
+    }
+
+    pub fn ready_event_name_for_run(run_id: &str) -> String {
+        format!(r"Local\ShareCordBR-Ready-{run_id}")
+    }
+
+    pub const GLOBAL_STOP_EVENT: &str = r"Local\ShareCordBR-Stop";
+
+    pub struct IpInterfaceWatcher {
+        handle: HANDLE,
+        event: OwnedHandle,
+    }
+
+    unsafe extern "system" fn ip_if_cb(
+        ctx: *const c_void,
+        _row: *const windows_sys::Win32::NetworkManagement::IpHelper::MIB_IPINTERFACE_ROW,
+        _kind: windows_sys::Win32::NetworkManagement::IpHelper::MIB_NOTIFICATION_TYPE,
+    ) {
+        if !ctx.is_null() {
+            let ev = ctx as HANDLE;
+            unsafe {
+                let _ = SetEvent(ev);
+            }
+        }
+    }
+
+    impl IpInterfaceWatcher {
+        pub fn new() -> Option<Self> {
+            use windows_sys::Win32::NetworkManagement::IpHelper::NotifyIpInterfaceChange;
+            use windows_sys::Win32::Networking::WinSock::AF_INET;
+
+            let ev = unsafe { CreateEventW(core::ptr::null(), 0, 0, core::ptr::null()) };
+            if ev.is_null() {
+                return None;
+            }
+            let mut handle: HANDLE = core::ptr::null_mut();
+            let rc = unsafe {
+                NotifyIpInterfaceChange(
+                    AF_INET,
+                    Some(ip_if_cb),
+                    ev as *const c_void,
+                    0,
+                    &mut handle,
+                )
+            };
+            if rc != 0 || handle.is_null() {
+                unsafe { CloseHandle(ev) };
+                return None;
+            }
+            Some(Self {
+                handle,
+                event: OwnedHandle(ev),
+            })
+        }
+
+        pub fn event_handle(&self) -> HANDLE {
+            self.event.0
+        }
+    }
+
+    impl Drop for IpInterfaceWatcher {
+        fn drop(&mut self) {
+            use windows_sys::Win32::NetworkManagement::IpHelper::CancelMibChangeNotify2;
+            if !self.handle.is_null() {
+                let _ = unsafe { CancelMibChangeNotify2(self.handle) };
+                self.handle = core::ptr::null_mut();
+            }
+        }
+    }
+}
+
+/// Shared single-threaded non-blocking WinSock2 `select()` TCP connect probe multiplexer.
+/// Avoids `WSAPoll` (broken `WSAECONNREFUSED` on older Windows 10 builds — Bug 309411).
+#[cfg(windows)]
+pub(crate) fn probe_tcp_targets_select(
+    targets: &[SocketAddr],
+    hard_deadline: Duration,
+    early_stop_count: usize,
+) -> Vec<(usize, u32)> {
+    use windows_sys::Win32::Networking::WinSock::{
+        AF_INET, AF_INET6, FD_SET, FIONBIO, IN_ADDR, IN6_ADDR, INVALID_SOCKET, IPPROTO_TCP,
+        SO_ERROR, SOCK_STREAM, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6, SOCKET, SOCKET_ERROR,
+        SOL_SOCKET, TIMEVAL, WSADATA, WSAECONNREFUSED, WSAEINPROGRESS, WSAEWOULDBLOCK,
+        WSAGetLastError, WSAStartup, closesocket, connect, getsockopt, ioctlsocket, select, socket,
+    };
+
+    static WSA_INIT: std::sync::Once = std::sync::Once::new();
+    WSA_INIT.call_once(|| {
+        let mut data: WSADATA = unsafe { core::mem::zeroed() };
+        let _ = unsafe { WSAStartup(0x0202, &mut data) };
+    });
+
+    const FD_SETSIZE: usize = 64;
+
+    struct OwnedSock(SOCKET);
+    impl Drop for OwnedSock {
+        fn drop(&mut self) {
+            if self.0 != INVALID_SOCKET {
+                unsafe {
+                    let _ = closesocket(self.0);
+                }
+            }
+        }
+    }
+
+    let start = Instant::now();
+    let deadline = start + hard_deadline;
+    let mut pending: Vec<(usize, OwnedSock)> = Vec::with_capacity(targets.len().min(FD_SETSIZE));
+    let mut results: Vec<(usize, u32)> = Vec::with_capacity(targets.len());
+
+    for (idx, addr) in targets.iter().enumerate().take(FD_SETSIZE) {
+        let fam = if addr.is_ipv4() { AF_INET } else { AF_INET6 };
+        let raw_s = unsafe { socket(i32::from(fam), SOCK_STREAM, IPPROTO_TCP) };
+        if raw_s == INVALID_SOCKET {
+            continue;
+        }
+        let mut nonblock: u32 = 1;
+        if unsafe { ioctlsocket(raw_s, FIONBIO, &mut nonblock) } == SOCKET_ERROR {
+            unsafe {
+                let _ = closesocket(raw_s);
+            }
+            continue;
+        }
+        let rc = match *addr {
+            SocketAddr::V4(v4) => {
+                let mut sa: SOCKADDR_IN = unsafe { core::mem::zeroed() };
+                sa.sin_family = AF_INET;
+                sa.sin_port = v4.port().to_be();
+                let mut in_addr: IN_ADDR = unsafe { core::mem::zeroed() };
+                in_addr.S_un.S_addr = u32::from_ne_bytes(v4.ip().octets());
+                sa.sin_addr = in_addr;
+                unsafe {
+                    connect(
+                        raw_s,
+                        (&raw const sa).cast::<SOCKADDR>(),
+                        core::mem::size_of::<SOCKADDR_IN>() as i32,
+                    )
+                }
+            }
+            SocketAddr::V6(v6) => {
+                let mut sa: SOCKADDR_IN6 = unsafe { core::mem::zeroed() };
+                sa.sin6_family = AF_INET6;
+                sa.sin6_port = v6.port().to_be();
+                let mut in6: IN6_ADDR = unsafe { core::mem::zeroed() };
+                in6.u.Byte = v6.ip().octets();
+                sa.sin6_addr = in6;
+                unsafe {
+                    connect(
+                        raw_s,
+                        (&raw const sa).cast::<SOCKADDR>(),
+                        core::mem::size_of::<SOCKADDR_IN6>() as i32,
+                    )
+                }
+            }
+        };
+        if rc == 0 {
+            let ms = start.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
+            results.push((idx, ms));
+            unsafe {
+                let _ = closesocket(raw_s);
+            }
+            if early_stop_count > 0 && results.len() >= early_stop_count {
+                return results;
+            }
+            continue;
+        }
+        let wsa_err = unsafe { WSAGetLastError() };
+        if wsa_err == WSAEWOULDBLOCK || wsa_err == WSAEINPROGRESS {
+            pending.push((idx, OwnedSock(raw_s)));
+        } else if wsa_err == WSAECONNREFUSED {
+            let ms = start.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
+            results.push((idx, ms));
+            unsafe {
+                let _ = closesocket(raw_s);
+            }
+            if early_stop_count > 0 && results.len() >= early_stop_count {
+                return results;
+            }
+        } else {
+            unsafe {
+                let _ = closesocket(raw_s);
+            }
+        }
+    }
+
+    while !pending.is_empty() {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let mut write_set: FD_SET = unsafe { core::mem::zeroed() };
+        let mut except_set: FD_SET = unsafe { core::mem::zeroed() };
+        for (_, sock) in &pending {
+            let w_n = write_set.fd_count as usize;
+            if w_n < FD_SETSIZE {
+                write_set.fd_array[w_n] = sock.0;
+                write_set.fd_count += 1;
+            }
+            let e_n = except_set.fd_count as usize;
+            if e_n < FD_SETSIZE {
+                except_set.fd_array[e_n] = sock.0;
+                except_set.fd_count += 1;
+            }
+        }
+        let rem = deadline.saturating_duration_since(now);
+        let tv = TIMEVAL {
+            tv_sec: rem.as_secs() as i32,
+            tv_usec: rem.subsec_micros() as i32,
+        };
+        let ready = unsafe {
+            select(
+                0,
+                core::ptr::null_mut(),
+                &mut write_set,
+                &mut except_set,
+                &tv,
+            )
+        };
+        if ready <= 0 {
+            break;
+        }
+        let elapsed_ms = start.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
+        let mut still_pending = Vec::with_capacity(pending.len());
+        for (idx, sock) in pending {
+            let in_w = (0..write_set.fd_count as usize).any(|i| write_set.fd_array[i] == sock.0);
+            let in_e = (0..except_set.fd_count as usize).any(|i| except_set.fd_array[i] == sock.0);
+            if !in_w && !in_e {
+                still_pending.push((idx, sock));
+                continue;
+            }
+            let mut so_err: i32 = 0;
+            let mut opt_len = core::mem::size_of::<i32>() as i32;
+            let g_rc = unsafe {
+                getsockopt(
+                    sock.0,
+                    SOL_SOCKET,
+                    SO_ERROR,
+                    (&raw mut so_err).cast(),
+                    &mut opt_len,
+                )
+            };
+            if g_rc == 0 && (so_err == 0 || so_err == WSAECONNREFUSED) {
+                results.push((idx, elapsed_ms));
+            }
+            // OwnedSock drops and closes socket immediately.
+        }
+        pending = still_pending;
+        if early_stop_count > 0 && results.len() >= early_stop_count {
+            break;
+        }
+    }
+
+    results
+}
+
+#[cfg(not(windows))]
+pub(crate) fn probe_tcp_targets_select(
+    targets: &[SocketAddr],
+    hard_deadline: Duration,
+    early_stop_count: usize,
+) -> Vec<(usize, u32)> {
+    let mut out = Vec::new();
+    for (idx, addr) in targets.iter().enumerate() {
+        let start = Instant::now();
+        let res = TcpStream::connect_timeout(addr, hard_deadline);
+        let ok = res.is_ok()
+            || matches!(&res, Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused);
+        if ok {
+            out.push((idx, start.elapsed().as_millis() as u32));
+            if early_stop_count > 0 && out.len() >= early_stop_count {
+                break;
+            }
+        }
+    }
+    out
+}
+
+struct PeerDnsCacheEntry {
+    fetched_at: Instant,
+    ip: IpAddr,
+}
+
+static PEER_DNS_CACHE: OnceLock<Mutex<std::collections::HashMap<String, PeerDnsCacheEntry>>> =
+    OnceLock::new();
+
+pub fn invalidate_peer_dns_cache() {
+    if let Some(lock) = PEER_DNS_CACHE.get() {
+        lock.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+    invalidate_dns_cache();
+}
+
+pub fn resolve_peer_ip(host: &str, _port: u16) -> Option<IpAddr> {
+    resolve_peer_ip_bounded(host, DEFAULT_PEER_DNS_TIMEOUT, None)
+}
+
+pub fn resolve_peer_ip_bounded(
+    host: &str,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Option<IpAddr> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Some(ip);
     }
-    (host, port)
-        .to_socket_addrs()
-        .ok()?
-        .map(|s| s.ip())
-        .find(|ip| is_public_routable(*ip))
+    let cache = PEER_DNS_CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    let key = host.to_ascii_lowercase();
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get(&key)
+            && entry.fetched_at.elapsed() < PEER_DNS_TTL
+        {
+            return Some(entry.ip);
+        }
+    }
+    let resolved = resolve_single_host_bounded_v4_first(host, timeout, cancel)?;
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    guard.insert(
+        key,
+        PeerDnsCacheEntry {
+            fetched_at: Instant::now(),
+            ip: resolved,
+        },
+    );
+    Some(resolved)
 }
 
 fn resolve_endpoint_host(endpoint: &str) -> Option<IpAddr> {
@@ -269,27 +929,25 @@ fn resolve_endpoint_host(endpoint: &str) -> Option<IpAddr> {
     if trimmed.is_empty() {
         return None;
     }
-    if let Ok(sock) = trimmed.parse::<std::net::SocketAddr>() {
+    if let Ok(sock) = trimmed.parse::<SocketAddr>() {
         return Some(sock.ip());
     }
-    if let Some((raw_host, raw_port)) = trimmed.rsplit_once(':')
-        && let Ok(port) = raw_port.parse::<u16>()
-    {
+    if let Some((raw_host, _raw_port)) = trimmed.rsplit_once(':') {
         let host = raw_host.trim_matches(['[', ']']);
-        return resolve_peer_ip(host, port);
+        return resolve_peer_ip(host, 51820);
     }
     resolve_peer_ip(trimmed, 51820)
 }
 
 pub struct PreparedTunnelConfig {
-    pub config: serde_json::Value,
+    pub config_json: Zeroizing<Vec<u8>>,
     pub peer_ip: Option<IpAddr>,
     pub base_split_routes: Vec<IpPrefix>,
     pub full_static_prefixes: Vec<IpPrefix>,
 }
 
-/// Fast connect-path config preparation: skips duplicate 74 MB SHA-256 and pre-UAC `sing-box check`
-/// because the elevated daemon runs authoritative SHA-256 verification and captures `sing-box run` errors.
+/// Fast connect-path config preparation using bounded async DNS, TTL cache, uplink MTU clamp,
+/// and zero-DOM typed JSON serialization directly into `Zeroizing<Vec<u8>>`.
 pub fn prepare_tunnel_config(
     wg: &WireGuardConfig,
     target_mode: TargetMode,
@@ -297,33 +955,57 @@ pub fn prepare_tunnel_config(
     installs: &[DiscordInstallation],
     assets: &SingBoxAssets,
 ) -> Result<PreparedTunnelConfig, String> {
-    if !assets.exe_path.is_file() || !assets.manifest_path.is_file() {
-        return Err(format!(
-            "Binario sing-box nao encontrado em {}. Execute scripts/prepare-singbox.ps1.",
-            assets.exe_path.display()
-        ));
-    }
+    let never = AtomicBool::new(false);
+    prepare_tunnel_config_with_cancel(wg, target_mode, routing_mode, installs, assets, &never)
+}
+
+pub fn prepare_tunnel_config_with_cancel(
+    wg: &WireGuardConfig,
+    target_mode: TargetMode,
+    routing_mode: RoutingMode,
+    installs: &[DiscordInstallation],
+    _assets: &SingBoxAssets,
+    cancel: &AtomicBool,
+) -> Result<PreparedTunnelConfig, String> {
     let targets = collect_routing_targets(target_mode, installs);
     if targets.process_paths.is_empty() && targets.process_names.is_empty() {
         return Err("Nenhum processo Discord selecionado ou encontrado para o modo atual.".into());
     }
-    let (resolved, peer_ip) = std::thread::scope(|scope| {
-        let h_hosts = scope.spawn(resolve_discord_hosts);
-        let h_peer = scope.spawn(|| resolve_peer_ip(&wg.peer.endpoint_host, wg.peer.endpoint_port));
-        (
-            h_hosts.join().unwrap_or_default(),
-            h_peer.join().unwrap_or(None),
-        )
-    });
+    let include_direct = routing_mode == RoutingMode::Full;
+    let resolved = resolve_discord_hosts_cached_for(include_direct, Some(cancel));
+    if cancel.load(Ordering::Acquire) {
+        return Err("Conexão cancelada.".into());
+    }
+    let peer_ip = resolve_peer_ip_bounded(
+        &wg.peer.endpoint_host,
+        DEFAULT_PEER_DNS_TIMEOUT,
+        Some(cancel),
+    );
+    if cancel.load(Ordering::Acquire) {
+        return Err("Conexão cancelada.".into());
+    }
+    let uplink_mtu = peer_ip.and_then(query_uplink_mtu);
+
     let base_split_routes = exclude_peer_ip(&split_base_prefixes(&resolved), peer_ip);
-    let full_static_prefixes = exclude_peer_ip(&full_mode_prefixes(&resolved), peer_ip);
+    let full_static_prefixes = if routing_mode == RoutingMode::Full {
+        exclude_peer_ip(&full_mode_prefixes(&resolved), peer_ip)
+    } else {
+        Vec::new()
+    };
     let route_addresses = match routing_mode {
         RoutingMode::Full => &full_static_prefixes,
         RoutingMode::SplitVoiceBr => &base_split_routes,
     };
-    let config = build_singbox_config(wg, &targets, routing_mode, route_addresses, peer_ip);
+    let config_json = serialize_singbox_config_bytes(
+        wg,
+        &targets,
+        routing_mode,
+        route_addresses,
+        peer_ip,
+        uplink_mtu,
+    )?;
     Ok(PreparedTunnelConfig {
-        config,
+        config_json,
         peer_ip,
         base_split_routes,
         full_static_prefixes,
@@ -339,8 +1021,17 @@ pub fn build_and_validate_config(
 ) -> Result<serde_json::Value, String> {
     verify_singbox_binary(&assets.exe_path, &assets.manifest_path)?;
     let prepared = prepare_tunnel_config(wg, target_mode, routing_mode, installs, assets)?;
-    validate_config_with_singbox(&assets.exe_path, &prepared.config)?;
-    Ok(prepared.config)
+    validate_config_bytes_with_singbox(&assets.exe_path, &prepared.config_json)?;
+    let val = serde_json::from_slice(&prepared.config_json).unwrap_or_else(|_| {
+        build_singbox_config(
+            wg,
+            &collect_routing_targets(target_mode, installs),
+            routing_mode,
+            &prepared.base_split_routes,
+            prepared.peer_ip,
+        )
+    });
+    Ok(val)
 }
 
 pub fn start_tunnel_elevated(
@@ -373,10 +1064,39 @@ pub fn start_tunnel_elevated_with_progress<F>(
     installs: &[DiscordInstallation],
     assets: &SingBoxAssets,
     cancel: &AtomicBool,
-    mut on_stage: F,
+    on_stage: F,
 ) -> Result<(), String>
 where
     F: FnMut(&'static str),
+{
+    start_tunnel_elevated_with_hooks(
+        data_dir,
+        wg,
+        target_mode,
+        routing_mode,
+        installs,
+        assets,
+        cancel,
+        on_stage,
+        || {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn start_tunnel_elevated_with_hooks<F, P>(
+    data_dir: &Path,
+    wg: &WireGuardConfig,
+    target_mode: TargetMode,
+    routing_mode: RoutingMode,
+    installs: &[DiscordInstallation],
+    assets: &SingBoxAssets,
+    cancel: &AtomicBool,
+    mut on_stage: F,
+    on_daemon_launched: P,
+) -> Result<(), String>
+where
+    F: FnMut(&'static str),
+    P: FnOnce(),
 {
     if let Some(status) = read_daemon_status(data_dir)
         && status.active
@@ -388,35 +1108,44 @@ where
     }
 
     on_stage("Validando perfil WireGuard…");
-    let prepared = prepare_tunnel_config(wg, target_mode, routing_mode, installs, assets)?;
+    let prepared =
+        prepare_tunnel_config_with_cancel(wg, target_mode, routing_mode, installs, assets, cancel)?;
     if cancel.load(Ordering::Acquire) {
         return Err("Conexão cancelada.".into());
     }
 
     let peer_ip = prepared.peer_ip;
+    let started_ms = unix_ms();
+    let run_id = next_run_id(started_ms);
     let rt_dir = runtime_dir(data_dir);
-    fs::create_dir_all(&rt_dir)
-        .map_err(|e| format!("Falha ao preparar diretorio de execucao: {e}"))?;
+    let cfg_path = runtime_run_config_path(data_dir, &run_id);
 
-    let _ = fs::remove_file(stop_signal_path(data_dir));
-
-    let cfg_path = runtime_config_path(data_dir);
-    let cfg_bytes = serde_json::to_vec(&prepared.config)
-        .map_err(|e| format!("Falha ao serializar configuracao do sing-box: {e}"))?;
-    fs::write(&cfg_path, &cfg_bytes)
-        .map_err(|e| format!("Falha ao gravar configuracao temporaria do sing-box: {e}"))?;
-    save_precomputed_routes(
-        data_dir,
-        &prepared.base_split_routes,
-        &prepared.full_static_prefixes,
-        peer_ip,
-    );
+    // Atomic write with lazy create_dir_all.
+    let tmp_cfg = unique_temp_path(&cfg_path);
+    if let Err(e) = fs::write(&tmp_cfg, &*prepared.config_json) {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            fs::create_dir_all(&rt_dir)
+                .map_err(|ce| format!("Falha ao preparar diretorio de execucao: {ce}"))?;
+            fs::write(&tmp_cfg, &*prepared.config_json).map_err(|we| {
+                format!("Falha ao gravar configuracao temporaria do sing-box: {we}")
+            })?;
+        } else {
+            return Err(format!(
+                "Falha ao gravar configuracao temporaria do sing-box: {e}"
+            ));
+        }
+    }
+    if let Err(e) = atomic_replace_file(&tmp_cfg, &cfg_path) {
+        let _ = fs::remove_file(&tmp_cfg);
+        return Err(format!(
+            "Falha ao finalizar configuracao temporaria do sing-box: {e}"
+        ));
+    }
 
     let current_exe = match std::env::current_exe() {
         Ok(exe) if exe.is_file() => exe,
         Ok(_) => {
             scrub_and_remove_file(&cfg_path);
-            let _ = fs::remove_file(runtime_routes_path(data_dir));
             return Err(
                 "O executável foi atualizado enquanto estava aberto. Feche e abra o ShareCordBR novamente."
                     .into(),
@@ -424,12 +1153,22 @@ where
         }
         Err(e) => {
             scrub_and_remove_file(&cfg_path);
-            let _ = fs::remove_file(runtime_routes_path(data_dir));
             return Err(format!(
                 "Nao foi possivel localizar o proprio executavel: {e}"
             ));
         }
     };
+
+    // Pre-warm sing-box.exe into the OS page cache during UAC think-time so daemon SHA-256 hits RAM.
+    let prewarm_path = assets.exe_path.clone();
+    let _ = thread::Builder::new()
+        .name("prewarm-singbox".into())
+        .spawn(move || {
+            if let Ok(mut f) = File::open(&prewarm_path) {
+                let mut sink = [0u8; 256 * 1024];
+                while matches!(f.read(&mut sink), Ok(n) if n > 0) {}
+            }
+        });
 
     let mut args = vec![
         "--tunnel-daemon".to_owned(),
@@ -445,16 +1184,18 @@ where
         assets.manifest_path.to_string_lossy().into_owned(),
         "--endpoint".to_owned(),
         format!("{}:{}", wg.peer.endpoint_host, wg.peer.endpoint_port),
+        "--run-id".to_owned(),
+        run_id.clone(),
     ];
     if let Some(ip) = peer_ip {
         args.push("--peer-ip".to_owned());
         args.push(ip.to_string());
     }
 
-    // Clear stale daemon status before spawning so we never misread an earlier run's state.
-    let started_ms = unix_ms();
-    let _ = fs::remove_file(status_file_path(data_dir));
-
+    // Create cross-integrity ready event before launching daemon so wakeup is <1 ms.
+    #[cfg(windows)]
+    let ready_event =
+        win_ipc::create_shared_event(&win_ipc::ready_event_name_for_run(&run_id), true);
     let mut local_child: Option<Child> = None;
     let elevated_child = if is_elevated() {
         on_stage("Iniciando adaptador de rede ShareCordBR…");
@@ -473,7 +1214,6 @@ where
             }
             Err(e) => {
                 scrub_and_remove_file(&cfg_path);
-                let _ = fs::remove_file(runtime_routes_path(data_dir));
                 return Err(format!("Falha ao iniciar daemon do tunel: {e}"));
             }
         }
@@ -486,45 +1226,75 @@ where
             }
             Err(err) => {
                 scrub_and_remove_file(&cfg_path);
-                let _ = fs::remove_file(runtime_routes_path(data_dir));
                 return Err(err);
             }
         }
     };
 
+    // Allow caller to overlap Discord stop with daemon startup immediately after UAC approval.
+    on_daemon_launched();
+
     wait_for_daemon_ready(
         data_dir,
         &cfg_path,
+        &run_id,
         started_ms,
+        #[cfg(windows)]
+        ready_event.as_ref().map(|h| h.0),
         elevated_child.as_ref(),
         local_child.as_mut(),
         cancel,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn wait_for_daemon_ready(
     data_dir: &Path,
     cfg_path: &Path,
+    run_id: &str,
     started_ms: u64,
+    #[cfg(windows)] ready_event: Option<windows_sys::Win32::Foundation::HANDLE>,
     elevated_child: Option<&ElevatedChild>,
     mut local_child: Option<&mut Child>,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(20);
-    let mut poll_idx = 0usize;
+    let stop_run_file = stop_run_signal_path(data_dir, run_id);
+
+    let signal_stop_and_wait = |elev: Option<&ElevatedChild>, loc: &mut Option<&mut Child>| {
+        let _ = fs::create_dir_all(runtime_dir(data_dir));
+        let _ = fs::write(&stop_run_file, b"stop");
+        #[cfg(windows)]
+        {
+            if !run_id.is_empty() {
+                win_ipc::signal_named_event(&win_ipc::stop_event_name_for_run(run_id));
+            }
+            win_ipc::signal_named_event(win_ipc::GLOBAL_STOP_EVENT);
+        }
+        scrub_and_remove_file(cfg_path);
+        // Wait briefly so Daemon #1 exits before any retry Connect #2 can start.
+        #[cfg(windows)]
+        if let Some(child) = elev {
+            child.wait_timeout(Duration::from_secs(3));
+        }
+        if let Some(child) = loc.as_deref_mut() {
+            let wait_end = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < wait_end {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    };
+
     loop {
         if cancel.load(Ordering::Acquire) {
-            let _ = fs::create_dir_all(runtime_dir(data_dir));
-            let _ = fs::write(stop_signal_path(data_dir), b"stop");
-            scrub_and_remove_file(cfg_path);
-            let _ = fs::remove_file(runtime_routes_path(data_dir));
-            if read_daemon_status(data_dir).is_some_and(|s| s.active) {
-                let _ = stop_tunnel(data_dir);
-            }
+            signal_stop_and_wait(elevated_child, &mut local_child);
             return Err("Conexão cancelada.".into());
         }
         if let Some(status) = read_daemon_status(data_dir)
-            && status.updated_unix_ms >= started_ms
+            && status_matches_run(&status, run_id, started_ms)
         {
             if let Some(err) = status.error
                 && !status.active
@@ -546,13 +1316,12 @@ fn wait_for_daemon_ready(
             None
         };
         if let Some(code) = exited_code {
-            // Check immediately before sleeping briefly in case status flush is in flight.
             for wait_ms in [0u64, 30, 80] {
                 if wait_ms > 0 {
                     thread::sleep(Duration::from_millis(wait_ms));
                 }
                 if let Some(status) = read_daemon_status(data_dir)
-                    && status.updated_unix_ms >= started_ms
+                    && status_matches_run(&status, run_id, started_ms)
                 {
                     if let Some(err) = status.error
                         && !status.active
@@ -565,19 +1334,45 @@ fn wait_for_daemon_ready(
                 }
             }
             scrub_and_remove_file(cfg_path);
-            let _ = fs::remove_file(runtime_routes_path(data_dir));
             return Err(format!(
                 "O processo elevado encerrou antes de iniciar o túnel (código {code})."
             ));
         }
         if Instant::now() >= deadline {
-            scrub_and_remove_file(cfg_path);
-            let _ = fs::remove_file(runtime_routes_path(data_dir));
+            signal_stop_and_wait(elevated_child, &mut local_child);
             return Err("Tempo limite aguardando o adaptador Wintun iniciar.".into());
         }
-        let delay = READY_POLL_MS[poll_idx.min(READY_POLL_MS.len() - 1)];
-        poll_idx = poll_idx.saturating_add(1);
-        thread::sleep(Duration::from_millis(delay));
+
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Threading::WaitForMultipleObjects;
+            let mut wait_handles = Vec::with_capacity(2);
+            if let Some(ev) = ready_event {
+                wait_handles.push(ev);
+            }
+            if let Some(child) = elevated_child
+                && !child.0.is_null()
+            {
+                wait_handles.push(child.0);
+            }
+            if !wait_handles.is_empty() {
+                unsafe {
+                    WaitForMultipleObjects(wait_handles.len() as u32, wait_handles.as_ptr(), 0, 50);
+                }
+            } else {
+                thread::sleep(Duration::from_millis(35));
+            }
+        }
+        #[cfg(not(windows))]
+        thread::sleep(Duration::from_millis(35));
+    }
+}
+
+fn status_matches_run(status: &DaemonStatus, expected_run_id: &str, started_ms: u64) -> bool {
+    if !expected_run_id.is_empty() && !status.run_id.is_empty() {
+        status.run_id == expected_run_id
+    } else {
+        status.updated_unix_ms >= started_ms
     }
 }
 
@@ -596,6 +1391,15 @@ impl ElevatedChild {
         let mut code = 0u32;
         let ok = unsafe { GetExitCodeProcess(self.0, &mut code) };
         (ok != 0 && code != STILL_ACTIVE as u32).then_some(code)
+    }
+
+    fn wait_timeout(&self, timeout: Duration) {
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        if !self.0.is_null() {
+            unsafe {
+                WaitForSingleObject(self.0, timeout.as_millis().min(u32::MAX as u128) as u32);
+            }
+        }
     }
 }
 
@@ -653,7 +1457,8 @@ fn launch_elevated_self(exe: &Path, args: &[String]) -> Result<Option<ElevatedCh
         COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
     };
     use windows_sys::Win32::UI::Shell::{
-        SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
+        SEE_MASK_FLAG_NO_UI, SEE_MASK_NO_CONSOLE, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS,
+        SHELLEXECUTEINFOW, ShellExecuteExW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
@@ -692,7 +1497,8 @@ fn launch_elevated_self(exe: &Path, args: &[String]) -> Result<Option<ElevatedCh
 
     let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
     sei.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
-    sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+    sei.fMask =
+        SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI | SEE_MASK_NO_CONSOLE;
     sei.hwnd = find_own_window_hwnd();
     sei.lpVerb = op_w.as_ptr();
     sei.lpFile = file_w.as_ptr();
@@ -741,17 +1547,55 @@ fn quote_win_arg(arg: &str) -> String {
     out
 }
 
-pub fn stop_tunnel(data_dir: &Path) -> Result<(), String> {
-    let tracked_pid = read_daemon_status(data_dir)
-        .filter(|s| s.active)
-        .map(|s| s.pid);
-    let signal = stop_signal_path(data_dir);
+/// Non-blocking stop signal for `on_quit` when connect is still in flight.
+pub fn signal_tunnel_stop_fast(data_dir: &Path) {
     let rt = runtime_dir(data_dir);
-    fs::create_dir_all(&rt).map_err(|e| format!("Falha ao acessar runtime: {e}"))?;
-    fs::write(&signal, b"stop").map_err(|e| format!("Falha ao sinalizar parada do tunel: {e}"))?;
+    let _ = fs::create_dir_all(&rt);
+    let _ = fs::write(stop_signal_path(data_dir), b"stop");
+    if let Some(status) = read_daemon_status(data_dir)
+        && !status.run_id.is_empty()
+    {
+        let _ = fs::write(stop_run_signal_path(data_dir, &status.run_id), b"stop");
+        #[cfg(windows)]
+        win_ipc::signal_named_event(&win_ipc::stop_event_name_for_run(&status.run_id));
+    }
+    #[cfg(windows)]
+    win_ipc::signal_named_event(win_ipc::GLOBAL_STOP_EVENT);
+}
+
+pub fn stop_tunnel(data_dir: &Path) -> Result<(), String> {
+    let status_snapshot = read_daemon_status(data_dir).filter(|s| s.active);
+    let tracked_pid = status_snapshot.as_ref().map(|s| s.pid);
+    let tracked_run_id = status_snapshot
+        .as_ref()
+        .map(|s| s.run_id.as_str())
+        .unwrap_or("");
+    let signal = stop_signal_path(data_dir);
+    let run_signal = stop_run_signal_path(data_dir, tracked_run_id);
+
+    if let Err(e) = fs::write(&signal, b"stop") {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            fs::create_dir_all(runtime_dir(data_dir))
+                .map_err(|ce| format!("Falha ao acessar runtime: {ce}"))?;
+            fs::write(&signal, b"stop")
+                .map_err(|we| format!("Falha ao sinalizar parada do tunel: {we}"))?;
+        } else {
+            return Err(format!("Falha ao sinalizar parada do tunel: {e}"));
+        }
+    }
+    if run_signal != signal {
+        let _ = fs::write(&run_signal, b"stop");
+    }
+    #[cfg(windows)]
+    {
+        if !tracked_run_id.is_empty() {
+            win_ipc::signal_named_event(&win_ipc::stop_event_name_for_run(tracked_run_id));
+        }
+        win_ipc::signal_named_event(win_ipc::GLOBAL_STOP_EVENT);
+    }
 
     let deadline = Instant::now() + Duration::from_secs(10);
-    let mut delay_ms = 20u64;
+    let mut delay_ms = 12u64;
     loop {
         match read_daemon_status(data_dir) {
             Some(s) if s.active => {
@@ -759,7 +1603,7 @@ pub fn stop_tunnel(data_dir: &Path) -> Result<(), String> {
                     return Err("O daemon do tunel nao encerrou no tempo esperado.".into());
                 }
             }
-            None if tracked_pid.is_some_and(is_process_alive) => {
+            None if tracked_pid.is_some_and(|p| is_daemon_process_alive(p, tracked_run_id)) => {
                 if Instant::now() >= deadline {
                     return Err("O daemon do tunel nao encerrou no tempo esperado.".into());
                 }
@@ -767,12 +1611,14 @@ pub fn stop_tunnel(data_dir: &Path) -> Result<(), String> {
             _ => break,
         }
         thread::sleep(Duration::from_millis(delay_ms));
-        delay_ms = (delay_ms * 2).min(80);
+        delay_ms = (delay_ms * 2).min(60);
     }
 
     let _ = fs::remove_file(&signal);
-    scrub_and_remove_file(&runtime_config_path(data_dir));
-    let _ = fs::remove_file(runtime_routes_path(data_dir));
+    if run_signal != signal {
+        let _ = fs::remove_file(&run_signal);
+    }
+    cleanup_stale_runtime_unchecked(data_dir);
     Ok(())
 }
 
@@ -784,6 +1630,7 @@ pub struct DaemonArgs {
     pub manifest_path: PathBuf,
     pub endpoint: String,
     pub peer_ip: Option<IpAddr>,
+    pub run_id: String,
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
@@ -819,10 +1666,12 @@ impl StderrDrain {
     }
 }
 
+/// Lossy UTF-8 byte reader with 4 KiB line cap so localized pt-BR Windows-1252 error strings
+/// never terminate the stderr drain pipe early.
 fn spawn_stderr_drain(stderr: Option<std::process::ChildStderr>) -> StderrDrain {
     let lines = Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_RING_CAP)));
     let done = Arc::new((Mutex::new(false), Condvar::new()));
-    let Some(stream) = stderr else {
+    let Some(mut stream) = stderr else {
         if let Ok(mut g) = done.0.lock() {
             *g = true;
         }
@@ -833,21 +1682,57 @@ fn spawn_stderr_drain(stderr: Option<std::process::ChildStderr>) -> StderrDrain 
     let spawned = thread::Builder::new()
         .name("singbox-stderr".into())
         .spawn(move || {
-            let reader = BufReader::new(stream);
-            for line_res in reader.lines() {
-                let Ok(raw) = line_res else {
-                    break;
-                };
-                let trimmed = raw.trim();
-                if trimmed.is_empty() {
-                    continue;
+            let mut chunk = [0u8; 1024];
+            let mut line_buf: Vec<u8> = Vec::with_capacity(512);
+            let flush_line = |raw: &mut Vec<u8>| {
+                if raw.is_empty() {
+                    return;
                 }
-                let cleaned = truncate_chars(trimmed, STDERR_LINE_MAX_CHARS);
-                if let Ok(mut guard) = ring.lock() {
-                    if guard.len() >= STDERR_RING_CAP {
-                        guard.pop_front();
+                let lossy = String::from_utf8_lossy(raw);
+                let trimmed = lossy.trim();
+                if !trimmed.is_empty() {
+                    let cleaned = truncate_chars(trimmed, STDERR_LINE_MAX_CHARS);
+                    if let Ok(mut guard) = ring.lock() {
+                        if guard.len() >= STDERR_RING_CAP {
+                            guard.pop_front();
+                        }
+                        guard.push_back(cleaned);
                     }
-                    guard.push_back(cleaned);
+                }
+                raw.clear();
+            };
+
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) => {
+                        flush_line(&mut line_buf);
+                        break;
+                    }
+                    Ok(n) => {
+                        let mut slice = &chunk[..n];
+                        while !slice.is_empty() {
+                            if let Some(nl) = memchr::memchr(b'\n', slice) {
+                                let part = &slice[..nl];
+                                let room = STDERR_READ_CAP_BYTES.saturating_sub(line_buf.len());
+                                if room > 0 {
+                                    line_buf.extend_from_slice(&part[..part.len().min(room)]);
+                                }
+                                flush_line(&mut line_buf);
+                                slice = &slice[nl + 1..];
+                            } else {
+                                let room = STDERR_READ_CAP_BYTES.saturating_sub(line_buf.len());
+                                if room > 0 {
+                                    line_buf.extend_from_slice(&slice[..slice.len().min(room)]);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        flush_line(&mut line_buf);
+                        break;
+                    }
                 }
             }
             if let Ok(mut g) = done_sig.0.lock() {
@@ -870,42 +1755,131 @@ fn format_singbox_failure(prefix: &str, stderr_buf: &Arc<Mutex<VecDeque<String>>
     }
 }
 
+fn parse_route_addresses_from_config_bytes(bytes: &[u8]) -> Option<Vec<IpPrefix>> {
+    #[derive(Deserialize)]
+    struct CfgPeek {
+        #[serde(default)]
+        inbounds: Vec<InboundPeek>,
+    }
+    #[derive(Deserialize)]
+    struct InboundPeek {
+        #[serde(default)]
+        route_address: Vec<String>,
+    }
+    let peek: CfgPeek = serde_json::from_slice(bytes).ok()?;
+    let addrs = peek.inbounds.into_iter().next()?.route_address;
+    if addrs.is_empty() {
+        return None;
+    }
+    let parsed: Vec<IpPrefix> = addrs
+        .iter()
+        .filter_map(|s| IpPrefix::parse(s).ok())
+        .collect();
+    (!parsed.is_empty()).then_some(parsed)
+}
+
 pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
     let pid = std::process::id();
     let mode_label = args.mode.cli_value().to_owned();
-    let mut status_doc = make_status(false, pid, mode_label, 0, 0, args.endpoint, None);
+    let mut status_writer = StatusWriter::new(&args.state_dir);
+    let mut status_doc = make_status(
+        false,
+        pid,
+        args.run_id.clone(),
+        mode_label,
+        0,
+        0,
+        args.endpoint.clone(),
+        None,
+    );
     let stop_file = stop_signal_path(&args.state_dir);
+    let stop_run_file = stop_run_signal_path(&args.state_dir, &args.run_id);
 
-    if let Err(err) = verify_singbox_binary(&args.singbox_exe, &args.manifest_path) {
-        scrub_and_remove_file(&args.config_path);
-        let _ = fs::remove_file(runtime_routes_path(&args.state_dir));
-        status_doc.error = Some(err.clone());
-        status_doc.updated_unix_ms = unix_ms();
-        write_daemon_status(&args.state_dir, &status_doc);
-        return Err(err);
-    }
-
-    let mut config_bytes = match fs::read(&args.config_path) {
-        Ok(bytes) => {
+    #[cfg(windows)]
+    let _daemon_mutex = match win_ipc::try_acquire_daemon_mutex() {
+        Some(m) => m,
+        None => {
             scrub_and_remove_file(&args.config_path);
-            bytes
-        }
-        Err(e) => {
-            scrub_and_remove_file(&args.config_path);
-            let _ = fs::remove_file(runtime_routes_path(&args.state_dir));
-            let err = format!("Falha ao ler configuracao do tunel: {e}");
+            let err = "Outra instancia do daemon do tunel ja esta em execucao.".to_owned();
             status_doc.error = Some(err.clone());
             status_doc.updated_unix_ms = unix_ms();
-            write_daemon_status(&args.state_dir, &status_doc);
+            status_writer.write(&status_doc);
             return Err(err);
         }
     };
 
-    let mut cmd = Command::new(&args.singbox_exe);
+    #[cfg(windows)]
+    let stop_event_run = if !args.run_id.is_empty() {
+        win_ipc::create_shared_event(&win_ipc::stop_event_name_for_run(&args.run_id), true)
+    } else {
+        None
+    };
+    #[cfg(windows)]
+    let stop_event_global = win_ipc::create_shared_event(win_ipc::GLOBAL_STOP_EVENT, true);
+    #[cfg(windows)]
+    let ready_event = if !args.run_id.is_empty() {
+        win_ipc::create_shared_event(&win_ipc::ready_event_name_for_run(&args.run_id), true)
+    } else {
+        None
+    };
+    #[cfg(windows)]
+    let signal_ready = || {
+        if let Some(ev) = &ready_event {
+            unsafe {
+                let _ = windows_sys::Win32::System::Threading::SetEvent(ev.0);
+            }
+        }
+    };
+    #[cfg(not(windows))]
+    let signal_ready = || {};
+
+    // Authoritative SHA-256 verification + FILE_SHARE_READ lock held across Command::spawn().
+    let verified_guard = match verify_and_lock_singbox(&args.singbox_exe, &args.manifest_path) {
+        Ok(g) => g,
+        Err(err) => {
+            scrub_and_remove_file(&args.config_path);
+            status_doc.error = Some(err.clone());
+            status_doc.updated_unix_ms = unix_ms();
+            status_writer.write(&status_doc);
+            signal_ready();
+            return Err(err);
+        }
+    };
+
+    let config_bytes = match read_and_scrub_file(&args.config_path) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            let err = format!("Falha ao ler configuracao do tunel: {e}");
+            status_doc.error = Some(err.clone());
+            status_doc.updated_unix_ms = unix_ms();
+            status_writer.write(&status_doc);
+            signal_ready();
+            return Err(err);
+        }
+    };
+
+    // Extract static prefixes directly from in-RAM config JSON (no daemon-routes.json file!).
+    let cfg_prefixes = parse_route_addresses_from_config_bytes(&config_bytes);
+    let peer_ip = args
+        .peer_ip
+        .or_else(|| resolve_endpoint_host(&status_doc.endpoint));
+
+    #[cfg(windows)]
+    let if_watcher = win_ipc::IpInterfaceWatcher::new();
+
+    let mut cmd = Command::new(verified_guard.path());
     cmd.args(["run", "-c", "stdin", "--disable-color"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
+
+    // Bound Go runtime workers/GC pacing to reduce jitter & RSS without hurting throughput.
+    let gomaxprocs = thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 4));
+    cmd.env("GOGC", "200")
+        .env("GOMEMLIMIT", "96MiB")
+        .env("GOMAXPROCS", gomaxprocs.to_string())
+        .env_remove("GODEBUG");
+
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -917,62 +1891,95 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            config_bytes.fill(0);
-            let _ = fs::remove_file(runtime_routes_path(&args.state_dir));
             let err = format!("Falha ao iniciar sing-box: {e}");
             status_doc.error = Some(err.clone());
             status_doc.updated_unix_ms = unix_ms();
-            write_daemon_status(&args.state_dir, &status_doc);
+            status_writer.write(&status_doc);
+            signal_ready();
             return Err(err);
         }
     };
+    drop(verified_guard);
 
+    // Spawn stderr drain BEFORE writing stdin to eliminate 4 KiB pipe deadlock risk.
+    let stderr_drain = spawn_stderr_drain(child.stderr.take());
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(&config_bytes);
         let _ = stdin.flush();
     }
-    config_bytes.fill(0);
+    drop(config_bytes);
 
-    let stderr_drain = spawn_stderr_drain(child.stderr.take());
     let _job = JobGuard::attach(&child);
 
-    // Wait for sing-box to create the Wintun adapter while watching for exit or early cancellation
+    // Overlap DualLogTailer seeding with Wintun adapter creation.
+    let app_data = std::env::var_os("APPDATA").map(PathBuf::from);
+    let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let seed_handle = thread::spawn(move || {
+        let mut splitter = StreamSplitter::new();
+        let tailer = DualLogTailer::new_seeded(app_data, local_app_data, &mut splitter);
+        (splitter, tailer)
+    });
+
+    let should_stop = || -> bool {
+        if stop_run_file.exists() || stop_file.exists() {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+            use windows_sys::Win32::System::Threading::WaitForSingleObject;
+            if let Some(ev) = &stop_event_run
+                && unsafe { WaitForSingleObject(ev.0, 0) } == WAIT_OBJECT_0
+            {
+                return true;
+            }
+            if let Some(ev) = &stop_event_global
+                && unsafe { WaitForSingleObject(ev.0, 0) } == WAIT_OBJECT_0
+            {
+                return true;
+            }
+        }
+        false
+    };
+
     let adapter_deadline = Instant::now() + Duration::from_secs(12);
-    let mut poll_idx = 0usize;
     let mut route_ctrl = loop {
-        if stop_file.exists() {
+        if should_stop() {
             let _ = child.kill();
             let _ = child.wait();
-            let _ = fs::remove_file(runtime_routes_path(&args.state_dir));
             let _ = fs::remove_file(&stop_file);
+            if stop_run_file != stop_file {
+                let _ = fs::remove_file(&stop_run_file);
+            }
             status_doc.active = false;
             status_doc.error = Some("Conexão cancelada.".into());
             status_doc.updated_unix_ms = unix_ms();
-            write_daemon_status(&args.state_dir, &status_doc);
+            status_writer.write(&status_doc);
+            signal_ready();
             return Err("Conexão cancelada.".into());
         }
         match child.try_wait() {
             Ok(Some(status)) => {
                 stderr_drain.wait_briefly(Duration::from_millis(80));
-                let _ = fs::remove_file(runtime_routes_path(&args.state_dir));
                 let err = format_singbox_failure(
                     &format!("sing-box encerrou ao iniciar ({status})"),
                     &stderr_drain.lines,
                 );
                 status_doc.error = Some(err.clone());
                 status_doc.updated_unix_ms = unix_ms();
-                write_daemon_status(&args.state_dir, &status_doc);
+                status_writer.write(&status_doc);
+                signal_ready();
                 return Err(err);
             }
             Ok(None) => {}
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = fs::remove_file(runtime_routes_path(&args.state_dir));
                 let err = format!("Erro ao verificar sing-box: {e}");
                 status_doc.error = Some(err.clone());
                 status_doc.updated_unix_ms = unix_ms();
-                write_daemon_status(&args.state_dir, &status_doc);
+                status_writer.write(&status_doc);
+                signal_ready();
                 return Err(err);
             }
         }
@@ -983,10 +1990,10 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
             Err(err) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = fs::remove_file(runtime_routes_path(&args.state_dir));
                 status_doc.error = Some(err.clone());
                 status_doc.updated_unix_ms = unix_ms();
-                write_daemon_status(&args.state_dir, &status_doc);
+                status_writer.write(&status_doc);
+                signal_ready();
                 return Err(err);
             }
         }
@@ -994,73 +2001,112 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
         if Instant::now() >= adapter_deadline {
             let _ = child.kill();
             let _ = child.wait();
-            let _ = fs::remove_file(runtime_routes_path(&args.state_dir));
+            stderr_drain.wait_briefly(Duration::from_millis(80));
             let err = format_singbox_failure(
                 &format!("Adaptador '{TUN_INTERFACE_NAME}' nao ficou disponivel em 12s"),
                 &stderr_drain.lines,
             );
             status_doc.error = Some(err.clone());
             status_doc.updated_unix_ms = unix_ms();
-            write_daemon_status(&args.state_dir, &status_doc);
+            status_writer.write(&status_doc);
+            signal_ready();
             return Err(err);
         }
-        let delay = READY_POLL_MS[poll_idx.min(READY_POLL_MS.len() - 1)];
-        poll_idx = poll_idx.saturating_add(1);
-        thread::sleep(Duration::from_millis(delay));
+
+        #[cfg(windows)]
+        if let Some(w) = &if_watcher {
+            use windows_sys::Win32::System::Threading::WaitForSingleObject;
+            unsafe {
+                WaitForSingleObject(w.event_handle(), 30);
+            }
+        } else {
+            thread::sleep(Duration::from_millis(25));
+        }
+        #[cfg(not(windows))]
+        thread::sleep(Duration::from_millis(25));
+    };
+    #[cfg(windows)]
+    drop(if_watcher);
+
+    let resolved_for_bypass = resolve_discord_hosts_cached_for(true, None);
+    let (base_split_routes, full_static_prefixes) = match (args.mode, cfg_prefixes) {
+        (RoutingMode::Full, Some(full)) => (Vec::new(), full),
+        (RoutingMode::SplitVoiceBr, Some(base)) => (base, Vec::new()),
+        (RoutingMode::Full, None) => (
+            Vec::new(),
+            exclude_peer_ip(&full_mode_prefixes(&resolved_for_bypass), peer_ip),
+        ),
+        (RoutingMode::SplitVoiceBr, None) => (
+            exclude_peer_ip(&split_base_prefixes(&resolved_for_bypass), peer_ip),
+            Vec::new(),
+        ),
     };
 
-    let (base_split_routes, full_static_prefixes, peer_ip) = if let Some((
-        base,
-        full,
-        cached_peer,
-    )) =
-        load_and_remove_precomputed_routes(&args.state_dir)
-    {
-        (base, full, args.peer_ip.or(cached_peer))
-    } else {
-        let p_ip = args
-            .peer_ip
-            .or_else(|| resolve_endpoint_host(&status_doc.endpoint));
-        let resolved_hosts = resolve_discord_hosts();
-        (
-            exclude_peer_ip(&split_base_prefixes(&resolved_hosts), p_ip),
-            exclude_peer_ip(&full_mode_prefixes(&resolved_hosts), p_ip),
-            p_ip,
-        )
-    };
+    let (mut splitter, mut tailer) = seed_handle.join().unwrap_or_else(|_| {
+        let mut s = StreamSplitter::new();
+        let t = DualLogTailer::new_seeded(
+            std::env::var_os("APPDATA").map(PathBuf::from),
+            std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
+            &mut s,
+        );
+        (s, t)
+    });
 
-    if args.mode == RoutingMode::SplitVoiceBr
-        && let Err(err) = route_ctrl.sync(&base_split_routes)
-    {
-        let _ = child.kill();
-        let _ = child.wait();
-        status_doc.error = Some(err.clone());
-        status_doc.updated_unix_ms = unix_ms();
-        write_daemon_status(&args.state_dir, &status_doc);
-        return Err(err);
+    // Base static bypasses: peer IP + disjoint direct-only CDN/latency IPs in SplitVoiceBr.
+    let mut base_bypass_ips: Vec<IpAddr> = Vec::with_capacity(16);
+    if let Some(pip) = peer_ip {
+        base_bypass_ips.push(pip);
+    }
+    if args.mode == RoutingMode::SplitVoiceBr {
+        for ip in resolved_for_bypass.all_direct_only_ips() {
+            if !base_bypass_ips.contains(&ip) {
+                base_bypass_ips.push(ip);
+            }
+        }
     }
 
-    let mut splitter = StreamSplitter::new();
-    let mut tailer = DualLogTailer::new_seeded(
-        std::env::var_os("APPDATA").map(PathBuf::from),
-        std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
-        &mut splitter,
-    );
-    let mut exit_err: Option<String> = None;
+    if args.mode == RoutingMode::SplitVoiceBr {
+        let mut bypass_now = base_bypass_ips.clone();
+        for vip in splitter.active_voice_ips() {
+            if !bypass_now.contains(&vip) {
+                bypass_now.push(vip);
+            }
+        }
+        if let Err(err) = route_ctrl.sync_split(&base_split_routes, &bypass_now, true) {
+            let _ = child.kill();
+            let _ = child.wait();
+            status_doc.error = Some(err.clone());
+            status_doc.updated_unix_ms = unix_ms();
+            status_writer.write(&status_doc);
+            signal_ready();
+            return Err(err);
+        }
+    }
 
+    #[cfg(windows)]
+    let mut dir_watchers: Vec<win_ipc::DirWatcher> = tailer
+        .watch_dirs()
+        .iter()
+        .filter_map(|p| win_ipc::DirWatcher::new(p))
+        .collect();
+
+    let mut exit_err: Option<String> = None;
     let mut last_reported_streams = 0usize;
     let mut last_full_extras: Vec<IpPrefix> = Vec::new();
     let mut desired_buf: Vec<IpPrefix> = Vec::with_capacity(base_split_routes.len() + 32);
+    let mut bypass_buf: Vec<IpAddr> = Vec::with_capacity(base_bypass_ips.len() + 8);
+    let mut last_rescan = Instant::now();
 
     status_doc.active = true;
     status_doc.active_stream_routes = 0;
     status_doc.extra_media_routes = 0;
     status_doc.error = None;
     status_doc.updated_unix_ms = unix_ms();
-    write_daemon_status(&args.state_dir, &status_doc);
+    status_writer.write(&status_doc);
+    signal_ready();
 
     loop {
-        if stop_file.exists() {
+        if should_stop() {
             break;
         }
         match child.try_wait() {
@@ -1081,24 +2127,40 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
             }
         }
 
+        if route_ctrl.refresh_physical_gateway_if_changed() {
+            invalidate_peer_dns_cache();
+        }
+
         let now = Instant::now();
-        let split_changed = tailer.poll(&mut splitter, now);
+        let force_scan = now.saturating_duration_since(last_rescan) >= Duration::from_secs(3);
+        let split_changed = tailer.poll_with_scan(&mut splitter, now, force_scan);
+        if force_scan {
+            last_rescan = now;
+        }
 
         match args.mode {
             RoutingMode::SplitVoiceBr => {
                 if split_changed {
                     desired_buf.clear();
                     desired_buf.extend_from_slice(&base_split_routes);
-                    let dynamic = exclude_peer_ip(&splitter.active_prefixes(now), peer_ip);
-                    desired_buf.extend_from_slice(&dynamic);
-                    let _ = route_ctrl.sync_with_options(&desired_buf, false);
+                    let dynamic = splitter.active_tun_prefixes_for_bypass();
+                    extend_excluding_peer_ip(&mut desired_buf, &dynamic, peer_ip);
 
-                    let stream_count = splitter.active_stream_count();
+                    bypass_buf.clear();
+                    bypass_buf.extend_from_slice(&base_bypass_ips);
+                    for vip in splitter.active_voice_ips() {
+                        if !bypass_buf.contains(&vip) {
+                            bypass_buf.push(vip);
+                        }
+                    }
+                    let _ = route_ctrl.sync_split(&desired_buf, &bypass_buf, false);
+
+                    let stream_count = splitter.cached_stream_count();
                     if stream_count != last_reported_streams {
                         last_reported_streams = stream_count;
                         status_doc.active_stream_routes = stream_count;
                         status_doc.updated_unix_ms = unix_ms();
-                        write_daemon_status(&args.state_dir, &status_doc);
+                        status_writer.write(&status_doc);
                     }
                 }
             }
@@ -1122,44 +2184,81 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
                         last_full_extras.extend_from_slice(&desired_buf);
                         status_doc.extra_media_routes = last_full_extras.len();
                         status_doc.updated_unix_ms = unix_ms();
-                        write_daemon_status(&args.state_dir, &status_doc);
+                        status_writer.write(&status_doc);
                     }
                 }
             }
         }
 
-        let poll_interval = match args.mode {
+        // Bounded adaptive timeout (NEVER INFINITE: un-flushed NTFS WriteFile emits 0 dir events).
+        let wait_ms: u32 = match args.mode {
             RoutingMode::SplitVoiceBr => {
                 if splitter.is_pending() {
-                    Duration::from_millis(20)
-                } else if last_reported_streams > 0 {
-                    Duration::from_millis(50)
+                    15
+                } else if splitter.has_active_voice() || last_reported_streams > 0 {
+                    25
                 } else {
-                    Duration::from_millis(100)
+                    250
                 }
             }
             RoutingMode::Full => {
                 if split_changed {
-                    Duration::from_millis(50)
+                    40
                 } else {
-                    Duration::from_millis(150)
+                    250
                 }
             }
         };
-        thread::sleep(poll_interval);
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+            use windows_sys::Win32::System::Threading::WaitForMultipleObjects;
+
+            let mut handles: Vec<HANDLE> = Vec::with_capacity(3 + dir_watchers.len());
+            if let Some(ev) = &stop_event_run {
+                handles.push(ev.0);
+            }
+            if let Some(ev) = &stop_event_global {
+                handles.push(ev.0);
+            }
+            handles.push(child.as_raw_handle() as HANDLE);
+            let dir_start = handles.len();
+            for dw in &dir_watchers {
+                if handles.len() < 64 {
+                    handles.push(dw.event_handle());
+                }
+            }
+            let rc = unsafe {
+                WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, wait_ms)
+            };
+            let idx = rc.wrapping_sub(WAIT_OBJECT_0) as usize;
+            if idx >= dir_start && idx < handles.len() {
+                let dw_idx = idx - dir_start;
+                dir_watchers[dw_idx].mark_signaled();
+                last_rescan = Instant::now() - Duration::from_secs(10);
+            }
+        }
+        #[cfg(not(windows))]
+        thread::sleep(Duration::from_millis(u64::from(wait_ms)));
     }
 
-    route_ctrl.clear();
+    // Kill sing-box FIRST, then clear routes for faster, cleaner Wintun teardown.
     let _ = child.kill();
     let _ = child.wait();
+    route_ctrl.clear();
     let _ = fs::remove_file(&stop_file);
+    if stop_run_file != stop_file {
+        let _ = fs::remove_file(&stop_run_file);
+    }
 
     status_doc.active = false;
     status_doc.active_stream_routes = 0;
     status_doc.extra_media_routes = 0;
     status_doc.error = exit_err.clone();
     status_doc.updated_unix_ms = unix_ms();
-    write_daemon_status(&args.state_dir, &status_doc);
+    status_writer.write(&status_doc);
 
     match exit_err {
         Some(e) => Err(e),
@@ -1168,22 +2267,8 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
 }
 
 pub fn probe_direct_tcp_rtt(host: &str, port: u16) -> Option<u128> {
-    let addr = if let Ok(ip) = host.parse::<IpAddr>() {
-        std::net::SocketAddr::new(ip, port)
-    } else {
-        let mut addrs = (host, port).to_socket_addrs().ok()?;
-        let mut fallback_v6 = None;
-        let mut chosen = None;
-        for a in addrs.by_ref() {
-            if a.is_ipv4() {
-                chosen = Some(a);
-                break;
-            } else if fallback_v6.is_none() {
-                fallback_v6 = Some(a);
-            }
-        }
-        chosen.or(fallback_v6)?
-    };
+    let ip = resolve_single_host_bounded_v4_first(host, DIAG_DNS_TIMEOUT, None)?;
+    let addr = SocketAddr::new(ip, port);
     let start = Instant::now();
     if TcpStream::connect_timeout(&addr, Duration::from_secs(2)).is_ok() {
         Some(start.elapsed().as_millis())
@@ -1192,43 +2277,21 @@ pub fn probe_direct_tcp_rtt(host: &str, port: u16) -> Option<u128> {
     }
 }
 
-/// Measures round-trip latency to a WireGuard peer using concurrent TCP SYN->SYN-ACK/RST probes.
+/// Measures round-trip latency to a WireGuard peer using single-threaded non-blocking `select()`,
+/// returning immediately on the first reply across ports `443` and `port`.
 pub fn probe_endpoint_rtt_ms(host: &str, port: u16) -> Option<u32> {
     let ip = resolve_peer_ip(host, port)?;
     probe_endpoint_rtt_ms_with_ip(ip, port)
 }
 
 pub fn probe_endpoint_rtt_ms_with_ip(ip: IpAddr, port: u16) -> Option<u32> {
-    let ports: &[u16] = if port == 443 { &[443] } else { &[443, port] };
-    let results: Vec<Option<u32>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = ports
-            .iter()
-            .map(|&probe_port| {
-                scope.spawn(move || {
-                    let addr = std::net::SocketAddr::new(ip, probe_port);
-                    let mut best: Option<u32> = None;
-                    for _ in 0..2 {
-                        let start = Instant::now();
-                        let res = TcpStream::connect_timeout(&addr, Duration::from_millis(550));
-                        let got_reply = match &res {
-                            Ok(_) => true,
-                            Err(e) => e.kind() == std::io::ErrorKind::ConnectionRefused,
-                        };
-                        if got_reply {
-                            let ms = start.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
-                            best = Some(best.map_or(ms, |prev| prev.min(ms)));
-                        } else if matches!(&res, Err(e) if e.kind() == std::io::ErrorKind::TimedOut)
-                        {
-                            break;
-                        }
-                    }
-                    best
-                })
-            })
-            .collect();
-        handles.into_iter().filter_map(|h| h.join().ok()).collect()
-    });
-    results.into_iter().flatten().min()
+    let targets: Vec<SocketAddr> = if port == 443 {
+        vec![SocketAddr::new(ip, 443)]
+    } else {
+        vec![SocketAddr::new(ip, 443), SocketAddr::new(ip, port)]
+    };
+    let hits = probe_tcp_targets_select(&targets, Duration::from_millis(550), 1);
+    hits.into_iter().map(|(_, ms)| ms).min()
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1288,7 +2351,7 @@ impl TunnelDiagnosis {
                         .peer_resolved_ip
                         .map_or_else(|| "indef.".into(), |ip| ip.to_string());
                     let msg = format!(
-                        "Túnel OK • RX {} / TX {} • Peer {peer_str} • BR {br_str} | Discord {discord_str}",
+                        "Túnel OK • RX {} / TX {} • Peer {peer_str} • BR {br_str} | Peer RTT {discord_str}",
                         format_bytes(stats.in_octets),
                         format_bytes(stats.out_octets),
                     );
@@ -1328,16 +2391,32 @@ pub fn diagnose_tunnel(wg: &WireGuardConfig, data_dir: &Path) -> TunnelDiagnosis
     let tunnel_active = read_daemon_status(data_dir).is_some_and(|s| s.active);
     let adapter_stats = query_adapter_stats(TUN_INTERFACE_NAME);
     let adapter_up = adapter_stats.is_some();
-    let (peer_resolved_ip, base_br_rtt_ms, discord_tcp_rtt_ms) = std::thread::scope(|scope| {
-        let h_peer = scope.spawn(|| resolve_peer_ip(&wg.peer.endpoint_host, wg.peer.endpoint_port));
+    let (peer_resolved_ip, base_br_rtt_ms, discord_tcp_rtt_ms) = thread::scope(|scope| {
+        let h_peer =
+            scope.spawn(|| resolve_peer_ip_bounded(&wg.peer.endpoint_host, DIAG_DNS_TIMEOUT, None));
         let h_br = scope.spawn(|| probe_direct_tcp_rtt("1.1.1.1", 443));
-        let h_dc = scope.spawn(|| probe_direct_tcp_rtt("discord.com", 443));
+        let h_dc = scope.spawn(|| {
+            if tunnel_active {
+                None
+            } else {
+                probe_direct_tcp_rtt("discord.com", 443)
+            }
+        });
         (
             h_peer.join().unwrap_or(None),
             h_br.join().unwrap_or(None),
             h_dc.join().unwrap_or(None),
         )
     });
+    // When tunnel is active, `sing-box` `stack: "mixed"` accepts discord.com TCP locally at 0 ms;
+    // measure real physical-NIC RTT to the WireGuard peer instead.
+    let effective_rtt = if tunnel_active {
+        peer_resolved_ip
+            .and_then(|ip| probe_endpoint_rtt_ms_with_ip(ip, wg.peer.endpoint_port))
+            .map(u128::from)
+    } else {
+        discord_tcp_rtt_ms
+    };
     let peer_udp_route_ok = !tunnel_active
         && peer_resolved_ip.is_some_and(|ip| check_udp_route_to_peer(ip, wg.peer.endpoint_port));
 
@@ -1348,7 +2427,7 @@ pub fn diagnose_tunnel(wg: &WireGuardConfig, data_dir: &Path) -> TunnelDiagnosis
         peer_resolved_ip,
         peer_udp_route_ok,
         base_br_rtt_ms,
-        discord_tcp_rtt_ms,
+        discord_tcp_rtt_ms: effective_rtt,
     }
 }
 
@@ -1477,17 +2556,28 @@ mod tests {
                 .as_nanos()
         ));
         fs::create_dir_all(&dir).unwrap();
-        let cfg_path = dir.join("sing-box.json");
+        let run_id = "test-run-1";
+        let cfg_path = dir.join("sing-box.test-run-1.json");
         fs::write(&cfg_path, b"{\"secret\":true}").unwrap();
         let cancel = AtomicBool::new(true);
 
-        let err = wait_for_daemon_ready(&dir, &cfg_path, unix_ms(), None, None, &cancel)
-            .expect_err("expected cancellation error");
+        let err = wait_for_daemon_ready(
+            &dir,
+            &cfg_path,
+            run_id,
+            unix_ms(),
+            #[cfg(windows)]
+            None,
+            None,
+            None,
+            &cancel,
+        )
+        .expect_err("expected cancellation error");
         assert!(err.contains("cancelada"));
         assert!(!cfg_path.exists(), "temporary config should be scrubbed");
         assert!(
-            stop_signal_path(&dir).exists(),
-            "stop signal should be written unconditionally on cancel"
+            stop_run_signal_path(&dir, run_id).exists(),
+            "per-run stop signal should be written on cancel"
         );
         let _ = fs::remove_dir_all(&dir);
     }

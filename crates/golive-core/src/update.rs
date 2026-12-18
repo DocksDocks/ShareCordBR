@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::fs;
+use std::io;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -17,7 +19,7 @@ pub struct AppUpdateInfo {
     pub release_url: String,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize)]
 struct UpdateCache {
     last_checked_unix_secs: u64,
     etag: Option<String>,
@@ -31,24 +33,28 @@ fn unix_secs_now() -> u64 {
         .unwrap_or(0)
 }
 
-fn load_update_cache(data_dir: &Path) -> UpdateCache {
-    let Ok(raw) = fs::read_to_string(data_dir.join(UPDATE_CACHE_FILE)) else {
-        return UpdateCache::default();
-    };
-    serde_json::from_str(&raw).unwrap_or_default()
-}
-
 fn save_update_cache(data_dir: &Path, cache: &UpdateCache) {
     let path = data_dir.join(UPDATE_CACHE_FILE);
     let tmp = crate::settings::unique_temp_path(&path);
-    if let Ok(bytes) = serde_json::to_vec(cache)
-        && fs::write(&tmp, &bytes).is_ok()
-        && crate::settings::atomic_replace_file(&tmp, &path).is_err()
-    {
+    let Ok(bytes) = serde_json::to_vec(cache) else {
+        return;
+    };
+    if let Err(err) = fs::write(&tmp, &bytes) {
+        if err.kind() == io::ErrorKind::NotFound
+            && fs::create_dir_all(data_dir).is_ok()
+            && fs::write(&tmp, &bytes).is_ok()
+        {
+            // Retry succeeded after lazy directory creation.
+        } else {
+            return;
+        }
+    }
+    if crate::settings::atomic_replace_file(&tmp, &path).is_err() {
         let _ = fs::remove_file(&tmp);
     }
 }
 
+#[cfg(test)]
 fn valid_cached_update(
     info: Option<&AppUpdateInfo>,
     current_version: &str,
@@ -64,15 +70,50 @@ fn valid_cached_update(
 }
 
 #[derive(Deserialize)]
-struct GithubLatestRelease {
-    #[serde(default)]
-    tag_name: String,
-    #[serde(default)]
-    html_url: String,
+struct GithubLatestRelease<'a> {
+    #[serde(borrow, default)]
+    tag_name: Cow<'a, str>,
+    #[serde(borrow, default)]
+    html_url: Cow<'a, str>,
     #[serde(default)]
     draft: bool,
     #[serde(default)]
     prerelease: bool,
+}
+
+#[derive(Deserialize)]
+struct UpdateCacheRef<'a> {
+    #[serde(default)]
+    last_checked_unix_secs: u64,
+    #[serde(borrow, default)]
+    etag: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    cached_update: Option<AppUpdateInfoRef<'a>>,
+}
+
+#[derive(Deserialize)]
+struct AppUpdateInfoRef<'a> {
+    #[serde(borrow)]
+    version: Cow<'a, str>,
+    #[serde(borrow)]
+    release_url: Cow<'a, str>,
+}
+
+fn valid_cached_update_ref(
+    info: Option<&AppUpdateInfoRef<'_>>,
+    current_version: &str,
+) -> Option<AppUpdateInfo> {
+    let info = info?;
+    let remote = parse_semver_triplet(info.version.as_ref())?;
+    let current = parse_semver_triplet(current_version)?;
+    if remote > current && info.release_url.starts_with(APP_RELEASES_URL_PREFIX) {
+        Some(AppUpdateInfo {
+            version: info.version.as_ref().to_owned(),
+            release_url: info.release_url.as_ref().to_owned(),
+        })
+    } else {
+        None
+    }
 }
 
 /// Parses a stable semantic version (`v1.2.3`, `1.2`, or `1.2.3+build`) into `(major, minor, patch)`.
@@ -112,12 +153,12 @@ fn parse_ascii_u64(part: &str) -> Option<u64> {
 
 /// Returns update metadata when `body` describes a newer stable release from the ShareCordBR repo.
 pub fn parse_newer_release(body: &[u8], current_version: &str) -> Option<AppUpdateInfo> {
-    let release: GithubLatestRelease = serde_json::from_slice(body).ok()?;
+    let release: GithubLatestRelease<'_> = serde_json::from_slice(body).ok()?;
     if release.draft || release.prerelease {
         return None;
     }
 
-    let remote = parse_semver_triplet(&release.tag_name)?;
+    let remote = parse_semver_triplet(release.tag_name.as_ref())?;
     let current = parse_semver_triplet(current_version)?;
     if remote <= current {
         return None;
@@ -138,31 +179,43 @@ pub fn parse_newer_release(body: &[u8], current_version: &str) -> Option<AppUpda
 #[cfg(windows)]
 pub fn check_latest_update_cached(data_dir: &Path, current_version: &str) -> Option<AppUpdateInfo> {
     let now = unix_secs_now();
-    let mut cache = load_update_cache(data_dir);
-    let cached_valid = valid_cached_update(cache.cached_update.as_ref(), current_version);
-    if cache.last_checked_unix_secs > 0
-        && now.saturating_sub(cache.last_checked_unix_secs) < UPDATE_CACHE_TTL_SECS
+    let raw_cache = fs::read(data_dir.join(UPDATE_CACHE_FILE)).ok();
+    let parsed_cache: UpdateCacheRef<'_> = raw_cache
+        .as_deref()
+        .and_then(|b| serde_json::from_slice(b).ok())
+        .unwrap_or(UpdateCacheRef {
+            last_checked_unix_secs: 0,
+            etag: None,
+            cached_update: None,
+        });
+    let cached_valid =
+        valid_cached_update_ref(parsed_cache.cached_update.as_ref(), current_version);
+    if parsed_cache.last_checked_unix_secs > 0
+        && now.saturating_sub(parsed_cache.last_checked_unix_secs) < UPDATE_CACHE_TTL_SECS
     {
         return cached_valid;
     }
 
-    let mut headers = String::from("Accept: application/vnd.github+json\r\n");
-    if let Some(etag) = cache.etag.as_deref()
+    let headers: Cow<'_, str> = if let Some(etag) = parsed_cache.etag.as_deref()
         && !etag.is_empty()
         && !etag.contains('\r')
         && !etag.contains('\n')
     {
-        headers.push_str("If-None-Match: ");
-        headers.push_str(etag);
-        headers.push_str("\r\n");
-    }
+        let mut h = String::with_capacity(56 + etag.len());
+        h.push_str("Accept: application/vnd.github+json\r\nIf-None-Match: ");
+        h.push_str(etag);
+        h.push_str("\r\n");
+        Cow::Owned(h)
+    } else {
+        Cow::Borrowed("Accept: application/vnd.github+json\r\n")
+    };
 
     let Ok(resp) = crate::proton::winhttp_request_with_options(
         APP_RELEASES_API_HOST,
         APP_UPDATE_USER_AGENT,
         "GET",
         APP_RELEASES_API_PATH,
-        &headers,
+        headers.as_ref(),
         None,
         &crate::proton::FAST_HTTP_TIMEOUTS,
         256 * 1024,
@@ -172,9 +225,12 @@ pub fn check_latest_update_cached(data_dir: &Path, current_version: &str) -> Opt
     };
 
     if resp.status == 304 {
-        cache.last_checked_unix_secs = now;
-        cache.cached_update = cached_valid.clone();
-        save_update_cache(data_dir, &cache);
+        let updated_cache = UpdateCache {
+            last_checked_unix_secs: now,
+            etag: parsed_cache.etag.map(|e| e.into_owned()),
+            cached_update: cached_valid.clone(),
+        };
+        save_update_cache(data_dir, &updated_cache);
         return cached_valid;
     }
 
@@ -185,7 +241,7 @@ pub fn check_latest_update_cached(data_dir: &Path, current_version: &str) -> Opt
     let newer = parse_newer_release(&resp.body, current_version);
     let updated_cache = UpdateCache {
         last_checked_unix_secs: now,
-        etag: resp.etag.or(cache.etag),
+        etag: resp.etag,
         cached_update: newer.clone(),
     };
     save_update_cache(data_dir, &updated_cache);

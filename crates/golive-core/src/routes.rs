@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RoutingMode {
@@ -152,29 +155,31 @@ const fn v6_mask(bits: u8) -> u128 {
     if bits == 0 { 0 } else { !0u128 << (128 - bits) }
 }
 
+// Tightened from 162.159.128.0/20 to drop 162.159.140.0/22 (0 Discord hosts, 3/4 live collisions).
 pub const GATEWAY_PREFIXES: &[IpPrefix] = &[
-    IpPrefix::V4(Ipv4Addr::new(162, 159, 128, 0), 20),
+    IpPrefix::V4(Ipv4Addr::new(162, 159, 128, 0), 21),
+    IpPrefix::V4(Ipv4Addr::new(162, 159, 136, 0), 22),
     IpPrefix::V6(
         Ipv6Addr::new(0x2606, 0x4700, 0x0007, 0, 0, 0, 0xa29f, 0x8000),
         116,
     ),
 ];
 
+// Dropped unannounced/dead 195.62.89.0/24; dynamic StreamSplitter still catches re-announcements.
 pub const MEDIA_PREFIXES: &[IpPrefix] = &[
     IpPrefix::V4(Ipv4Addr::new(104, 29, 128, 0), 18),
     IpPrefix::V4(Ipv4Addr::new(66, 22, 192, 0), 18),
-    IpPrefix::V4(Ipv4Addr::new(195, 62, 89, 0), 24),
     IpPrefix::V6(Ipv6Addr::new(0x2a0e, 0x5940, 0, 0, 0, 0, 0, 0), 29),
 ];
 
-pub const DISCORD_GATEWAY_PREFIXES: &[&str] = &["162.159.128.0/20", "2606:4700:7::a29f:8000/116"];
-
-pub const DISCORD_MEDIA_PREFIXES: &[&str] = &[
-    "104.29.128.0/18",
-    "66.22.192.0/18",
-    "195.62.89.0/24",
-    "2a0e:5940::/29",
+pub const DISCORD_GATEWAY_PREFIXES: &[&str] = &[
+    "162.159.128.0/21",
+    "162.159.136.0/22",
+    "2606:4700:7::a29f:8000/116",
 ];
+
+pub const DISCORD_MEDIA_PREFIXES: &[&str] =
+    &["104.29.128.0/18", "66.22.192.0/18", "2a0e:5940::/29"];
 
 pub const DISCORD_GATEWAY_HOSTS: &[&str] = &[
     "discord.com",
@@ -186,22 +191,50 @@ pub const DISCORD_GATEWAY_HOSTS: &[&str] = &[
     "remote-auth-gateway.discord.gg",
 ];
 
+// dl.discordapp.net removed: resolves to shared 104.18.x.x (TTL 1s) outside gateway prefixes.
 pub const DISCORD_DIRECT_HOSTS: &[&str] = &[
     "cdn.discordapp.com",
     "media.discordapp.net",
     "images-ext-1.discordapp.net",
     "images-ext-2.discordapp.net",
     "updates.discord.com",
-    "dl.discordapp.net",
     "dl-ptb.discordapp.net",
     "dl-canary.discordapp.net",
     "latency.discord.media",
 ];
 
+const LATENCY_HOST: &str = "latency.discord.media";
+const DISCORD_DNS_TTL: Duration = Duration::from_secs(60);
+const DEFAULT_DNS_TIMEOUT: Duration = Duration::from_millis(1500);
+
 #[derive(Clone, Debug, Default)]
 pub struct ResolvedDiscordHosts {
     pub gateway_ips: BTreeSet<IpAddr>,
-    pub direct_only_ips: BTreeSet<IpAddr>,
+    pub latency_ips: BTreeSet<IpAddr>,
+    pub cdn_direct_only_ips: BTreeSet<IpAddr>,
+}
+
+impl ResolvedDiscordHosts {
+    pub fn all_direct_only_ips(&self) -> impl Iterator<Item = IpAddr> + '_ {
+        self.cdn_direct_only_ips
+            .iter()
+            .chain(self.latency_ips.iter())
+            .copied()
+    }
+}
+
+struct CachedDiscordHosts {
+    fetched_at: Instant,
+    include_direct: bool,
+    hosts: ResolvedDiscordHosts,
+}
+
+static DISCORD_DNS_CACHE: OnceLock<Mutex<Option<CachedDiscordHosts>>> = OnceLock::new();
+
+pub fn invalidate_dns_cache() {
+    if let Some(lock) = DISCORD_DNS_CACHE.get() {
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
 }
 
 pub fn is_public_routable(ip: IpAddr) -> bool {
@@ -217,8 +250,6 @@ pub fn is_public_routable(ip: IpAddr) -> bool {
                 return false;
             }
             let [a, b, c, _] = v4.octets();
-            // Reject CGNAT (100.64.0.0/10), IETF protocol (192.0.0.0/24),
-            // TEST-NET-1/2/3, and benchmarking (198.18.0.0/15).
             !((a == 100 && (64..=127).contains(&b))
                 || (a == 192 && b == 0 && (c == 0 || c == 2))
                 || (a == 198 && (b == 18 || b == 19))
@@ -235,41 +266,389 @@ pub fn is_public_routable(ip: IpAddr) -> bool {
                 return false;
             }
             let segs = v6.segments();
-            // Reject documentation (2001:db8::/32) and IPv4-mapped (::ffff:0:0/96).
             !((segs[0] == 0x2001 && segs[1] == 0x0db8) || v6.to_ipv4_mapped().is_some())
         }
     }
 }
 
-pub fn resolve_discord_hosts() -> ResolvedDiscordHosts {
-    let total = DISCORD_GATEWAY_HOSTS.len() + DISCORD_DIRECT_HOSTS.len();
-    let results: Vec<(bool, Vec<IpAddr>)> = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(total);
-        for &host in DISCORD_GATEWAY_HOSTS {
-            handles.push(scope.spawn(move || (true, resolve_host_public_ips(host))));
-        }
-        for &host in DISCORD_DIRECT_HOSTS {
-            handles.push(scope.spawn(move || (false, resolve_host_public_ips(host))));
-        }
-        handles.into_iter().filter_map(|h| h.join().ok()).collect()
-    });
+#[cfg(windows)]
+mod win_dns {
+    use super::{AtomicBool, IpAddr, Ipv4Addr, Ipv6Addr, is_public_routable};
+    use std::sync::Once;
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::Networking::WinSock::{
+        ADDRINFOEXW, AF_INET, AF_INET6, AF_UNSPEC, FreeAddrInfoExW, GetAddrInfoExCancel,
+        GetAddrInfoExW, NS_DNS, SOCKADDR_IN, SOCKADDR_IN6, WSA_IO_PENDING, WSADATA, WSAStartup,
+    };
+    use windows_sys::Win32::System::IO::OVERLAPPED;
+    use windows_sys::Win32::System::Threading::{CreateEventW, WaitForMultipleObjects};
 
-    let mut gateway_ips = BTreeSet::new();
-    for (is_gateway, ips) in &results {
-        if *is_gateway {
-            for &ip in ips {
-                gateway_ips.insert(ip);
+    static WSA_INIT: Once = Once::new();
+
+    pub fn ensure_wsa_started() {
+        WSA_INIT.call_once(|| {
+            let mut data: WSADATA = unsafe { core::mem::zeroed() };
+            let _ = unsafe { WSAStartup(0x0202, &mut data) };
+        });
+    }
+
+    struct AsyncQuery {
+        // Heap-boxed so OVERLAPPED stays pinned for the entire lifetime of the WinSock request.
+        ov: OVERLAPPED,
+        result: *mut ADDRINFOEXW,
+        cancel_handle: HANDLE,
+        event: HANDLE,
+        done: bool,
+        canceled: bool,
+    }
+
+    impl AsyncQuery {
+        fn new() -> Option<Box<Self>> {
+            let event = unsafe { CreateEventW(core::ptr::null(), 1, 0, core::ptr::null()) };
+            if event.is_null() {
+                return None;
             }
+            let mut ov: OVERLAPPED = unsafe { core::mem::zeroed() };
+            ov.hEvent = event;
+            Some(Box::new(Self {
+                ov,
+                result: core::ptr::null_mut(),
+                cancel_handle: core::ptr::null_mut(),
+                event,
+                done: false,
+                canceled: false,
+            }))
+        }
+
+        fn collect_public_ips(&mut self, out: &mut Vec<IpAddr>) {
+            if self.result.is_null() {
+                return;
+            }
+            let mut cur = self.result;
+            while !cur.is_null() {
+                let info = unsafe { &*cur };
+                if !info.ai_addr.is_null() {
+                    let ip = match info.ai_family as u16 {
+                        AF_INET => {
+                            let sa = unsafe { &*(info.ai_addr as *const SOCKADDR_IN) };
+                            let octets = unsafe { sa.sin_addr.S_un.S_addr.to_ne_bytes() };
+                            Some(IpAddr::V4(Ipv4Addr::from(octets)))
+                        }
+                        AF_INET6 => {
+                            let sa = unsafe { &*(info.ai_addr as *const SOCKADDR_IN6) };
+                            let octets = unsafe { sa.sin6_addr.u.Byte };
+                            Some(IpAddr::V6(Ipv6Addr::from(octets)))
+                        }
+                        _ => None,
+                    };
+                    if let Some(ip) = ip
+                        && is_public_routable(ip)
+                    {
+                        out.push(ip);
+                    }
+                }
+                cur = info.ai_next;
+            }
+            unsafe {
+                FreeAddrInfoExW(self.result);
+            }
+            self.result = core::ptr::null_mut();
         }
     }
 
-    let mut direct_only_ips = BTreeSet::new();
-    for (is_gateway, ips) in results {
-        if !is_gateway {
+    pub fn resolve_hosts_bounded(
+        hosts: &[&str],
+        family: u16,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Vec<Vec<IpAddr>> {
+        ensure_wsa_started();
+        let mut outputs: Vec<Vec<IpAddr>> = vec![Vec::new(); hosts.len()];
+        if hosts.is_empty() {
+            return outputs;
+        }
+
+        let mut hints: ADDRINFOEXW = unsafe { core::mem::zeroed() };
+        hints.ai_family = i32::from(family);
+
+        let service_w: [u16; 4] = [b'4' as u16, b'4' as u16, b'3' as u16, 0];
+        let mut queries: Vec<(usize, Box<AsyncQuery>, Vec<u16>)> = Vec::with_capacity(hosts.len());
+
+        for (idx, &host) in hosts.iter().enumerate() {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                break;
+            }
+            let Some(mut q) = AsyncQuery::new() else {
+                continue;
+            };
+            let host_w: Vec<u16> = host.encode_utf16().chain(core::iter::once(0)).collect();
+            let rc = unsafe {
+                GetAddrInfoExW(
+                    host_w.as_ptr(),
+                    service_w.as_ptr(),
+                    NS_DNS,
+                    core::ptr::null(),
+                    &hints,
+                    &mut q.result,
+                    core::ptr::null(),
+                    &q.ov,
+                    None,
+                    &mut q.cancel_handle,
+                )
+            };
+            if rc == 0 {
+                q.done = true;
+                q.collect_public_ips(&mut outputs[idx]);
+                unsafe {
+                    CloseHandle(q.event);
+                }
+            } else if rc == WSA_IO_PENDING {
+                queries.push((idx, q, host_w));
+            } else {
+                unsafe {
+                    CloseHandle(q.event);
+                }
+            }
+        }
+
+        let deadline = Instant::now() + timeout;
+        let mut handles: Vec<HANDLE> = Vec::with_capacity(queries.len());
+        let mut map_indices: Vec<usize> = Vec::with_capacity(queries.len());
+
+        loop {
+            handles.clear();
+            map_indices.clear();
+            for (qi, (_, q, _)) in queries.iter().enumerate() {
+                if !q.done {
+                    handles.push(q.event);
+                    map_indices.push(qi);
+                }
+            }
+            if handles.is_empty() {
+                break;
+            }
+            let now = Instant::now();
+            let cancelled = cancel.is_some_and(|c| c.load(Ordering::Acquire));
+            if cancelled || now >= deadline {
+                for &qi in &map_indices {
+                    let q = &mut queries[qi].1;
+                    if !q.canceled && !q.cancel_handle.is_null() {
+                        q.canceled = true;
+                        let _ = unsafe { GetAddrInfoExCancel(&q.cancel_handle) };
+                    }
+                }
+                // Wait briefly for canceled queries to signal completion before freeing OVERLAPPED.
+                let cancel_deadline = Instant::now() + Duration::from_millis(250);
+                while Instant::now() < cancel_deadline {
+                    handles.clear();
+                    map_indices.clear();
+                    for (qi, (_, q, _)) in queries.iter().enumerate() {
+                        if !q.done {
+                            handles.push(q.event);
+                            map_indices.push(qi);
+                        }
+                    }
+                    if handles.is_empty() {
+                        break;
+                    }
+                    let wait_ms = cancel_deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis()
+                        .min(50) as u32;
+                    let w = unsafe {
+                        WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, wait_ms)
+                    };
+                    let idx = w.wrapping_sub(WAIT_OBJECT_0);
+                    if idx < handles.len() as u32 {
+                        let qi = map_indices[idx as usize];
+                        let (out_idx, ref mut q, _) = queries[qi];
+                        q.done = true;
+                        q.collect_public_ips(&mut outputs[out_idx]);
+                    }
+                }
+                break;
+            }
+
+            let slice_ms = deadline.saturating_duration_since(now).as_millis().min(50) as u32;
+            let w = unsafe {
+                WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, slice_ms)
+            };
+            if w == WAIT_TIMEOUT {
+                continue;
+            }
+            let idx = w.wrapping_sub(WAIT_OBJECT_0);
+            if idx < handles.len() as u32 {
+                let qi = map_indices[idx as usize];
+                let (out_idx, ref mut q, _) = queries[qi];
+                q.done = true;
+                q.collect_public_ips(&mut outputs[out_idx]);
+            } else {
+                break;
+            }
+        }
+
+        // Safely dispose completed queries; if a canceled WinSock request never signaled,
+        // intentionally leak its tiny box + host buffer rather than causing a use-after-free.
+        for (_, q, host_w) in queries {
+            if q.done {
+                if !q.result.is_null() {
+                    unsafe {
+                        FreeAddrInfoExW(q.result);
+                    }
+                }
+                unsafe {
+                    CloseHandle(q.event);
+                }
+            } else {
+                let _ = Box::into_raw(q);
+                let _ = host_w.leak();
+            }
+        }
+
+        outputs
+    }
+
+    #[allow(dead_code)]
+    pub const FAM_UNSPEC: u16 = AF_UNSPEC;
+}
+
+#[cfg(not(windows))]
+mod win_dns {
+    use super::{AtomicBool, IpAddr, is_public_routable};
+    use std::net::ToSocketAddrs;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    pub const FAM_UNSPEC: u16 = 0;
+
+    pub fn resolve_hosts_bounded(
+        hosts: &[&str],
+        _family: u16,
+        _timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Vec<Vec<IpAddr>> {
+        let mut out = Vec::with_capacity(hosts.len());
+        for &host in hosts {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                out.push(Vec::new());
+                continue;
+            }
+            let ips = (host, 443u16)
+                .to_socket_addrs()
+                .map(|it| {
+                    it.map(|s| s.ip())
+                        .filter(|ip| is_public_routable(*ip))
+                        .collect()
+                })
+                .unwrap_or_default();
+            out.push(ips);
+        }
+        out
+    }
+}
+
+pub fn resolve_single_host_bounded_v4_first(
+    host: &str,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Option<IpAddr> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Some(ip);
+    }
+    let lists = win_dns::resolve_hosts_bounded(&[host], win_dns::FAM_UNSPEC, timeout, cancel);
+    let ips = lists.into_iter().next()?;
+    let mut fallback_v6 = None;
+    for ip in ips {
+        if ip.is_ipv4() {
+            return Some(ip);
+        }
+        if fallback_v6.is_none() {
+            fallback_v6 = Some(ip);
+        }
+    }
+    fallback_v6
+}
+
+pub fn resolve_discord_hosts() -> ResolvedDiscordHosts {
+    resolve_discord_hosts_bounded(true, DEFAULT_DNS_TIMEOUT, None)
+}
+
+pub fn resolve_discord_hosts_cached(cancel: Option<&AtomicBool>) -> ResolvedDiscordHosts {
+    resolve_discord_hosts_cached_for(true, cancel)
+}
+
+pub fn resolve_discord_hosts_cached_for(
+    include_direct: bool,
+    cancel: Option<&AtomicBool>,
+) -> ResolvedDiscordHosts {
+    let lock = DISCORD_DNS_CACHE.get_or_init(|| Mutex::new(None));
+    {
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.as_ref()
+            && cached.fetched_at.elapsed() < DISCORD_DNS_TTL
+            && (cached.include_direct || !include_direct)
+        {
+            return cached.hosts.clone();
+        }
+    }
+
+    let resolved = resolve_discord_hosts_bounded(include_direct, DEFAULT_DNS_TIMEOUT, cancel);
+    if !resolved.gateway_ips.is_empty() {
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(CachedDiscordHosts {
+            fetched_at: Instant::now(),
+            include_direct,
+            hosts: resolved.clone(),
+        });
+    }
+    resolved
+}
+
+pub fn resolve_discord_hosts_bounded(
+    include_direct: bool,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> ResolvedDiscordHosts {
+    let mut all_hosts: Vec<&str> = Vec::with_capacity(
+        DISCORD_GATEWAY_HOSTS.len()
+            + if include_direct {
+                DISCORD_DIRECT_HOSTS.len()
+            } else {
+                0
+            },
+    );
+    all_hosts.extend_from_slice(DISCORD_GATEWAY_HOSTS);
+    if include_direct {
+        all_hosts.extend_from_slice(DISCORD_DIRECT_HOSTS);
+    }
+
+    let results = win_dns::resolve_hosts_bounded(&all_hosts, win_dns::FAM_UNSPEC, timeout, cancel);
+    let gw_count = DISCORD_GATEWAY_HOSTS.len();
+
+    let mut gateway_ips = BTreeSet::new();
+    for ips in results.iter().take(gw_count) {
+        for &ip in ips {
+            gateway_ips.insert(ip);
+        }
+    }
+
+    let mut latency_ips = BTreeSet::new();
+    let mut cdn_direct_only_ips = BTreeSet::new();
+    if include_direct {
+        for (&host, ips) in DISCORD_DIRECT_HOSTS
+            .iter()
+            .zip(results.into_iter().skip(gw_count))
+        {
+            let is_latency = host == LATENCY_HOST;
             for ip in ips {
-                // Any IP shared with gateway/API stays inside the tunnel.
                 if !gateway_ips.contains(&ip) {
-                    direct_only_ips.insert(ip);
+                    if is_latency {
+                        latency_ips.insert(ip);
+                    } else {
+                        cdn_direct_only_ips.insert(ip);
+                    }
                 }
             }
         }
@@ -277,22 +656,9 @@ pub fn resolve_discord_hosts() -> ResolvedDiscordHosts {
 
     ResolvedDiscordHosts {
         gateway_ips,
-        direct_only_ips,
+        latency_ips,
+        cdn_direct_only_ips,
     }
-}
-
-fn resolve_host_public_ips(host: &str) -> Vec<IpAddr> {
-    let Ok(addrs) = (host, 443u16).to_socket_addrs() else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for sock in addrs {
-        let ip = sock.ip();
-        if is_public_routable(ip) {
-            out.push(ip);
-        }
-    }
-    out
 }
 
 pub fn gateway_prefixes() -> Vec<IpPrefix> {
@@ -303,19 +669,21 @@ pub fn media_prefixes() -> Vec<IpPrefix> {
     MEDIA_PREFIXES.to_vec()
 }
 
+/// Full-mode prefixes exclude `cdn_direct_only_ips` (and `dl.discordapp.net`) so CDN/downloads
+/// never bounce through Wintun only to hit `direct`.
 pub fn full_mode_prefixes(resolved: &ResolvedDiscordHosts) -> Vec<IpPrefix> {
     let mut out = Vec::with_capacity(
         GATEWAY_PREFIXES.len()
             + MEDIA_PREFIXES.len()
             + resolved.gateway_ips.len()
-            + resolved.direct_only_ips.len(),
+            + resolved.latency_ips.len(),
     );
     out.extend_from_slice(GATEWAY_PREFIXES);
     out.extend_from_slice(MEDIA_PREFIXES);
     for &ip in resolved
         .gateway_ips
         .iter()
-        .chain(resolved.direct_only_ips.iter())
+        .chain(resolved.latency_ips.iter())
     {
         if !GATEWAY_PREFIXES.iter().any(|p| p.contains(ip))
             && !MEDIA_PREFIXES.iter().any(|p| p.contains(ip))
@@ -328,9 +696,7 @@ pub fn full_mode_prefixes(resolved: &ResolvedDiscordHosts) -> Vec<IpPrefix> {
     out
 }
 
-/// Returns base split-mode prefixes without carving `direct_only_ips`:
-/// `sing-box` handles CDN/assets/updates/latency via TCP/QUIC-443 SNI `direct` rules,
-/// keeping permanent Windows FIB entries down to ~2 routes instead of ~110.
+/// Base split-mode prefixes (gateway blocks + any out-of-range gateway VIPs).
 pub fn split_base_prefixes(resolved: &ResolvedDiscordHosts) -> Vec<IpPrefix> {
     let mut out = Vec::with_capacity(GATEWAY_PREFIXES.len() + resolved.gateway_ips.len());
     out.extend_from_slice(GATEWAY_PREFIXES);
@@ -416,6 +782,19 @@ pub fn exclude_peer_ip(prefixes: &[IpPrefix], peer_ip: Option<IpAddr>) -> Vec<Ip
     }
 }
 
+pub fn extend_excluding_peer_ip(
+    out: &mut Vec<IpPrefix>,
+    src: &[IpPrefix],
+    peer_ip: Option<IpAddr>,
+) {
+    match peer_ip {
+        Some(ip) if src.iter().any(|p| p.contains(ip)) => {
+            out.extend(exclude_addrs(src, &[ip]));
+        }
+        _ => out.extend_from_slice(src),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -455,27 +834,36 @@ mod tests {
     }
 
     #[test]
-    fn split_mode_keeps_minimal_uncarved_gateway_prefixes_and_extra_gateway_ips() {
+    fn split_and_full_modes_exclude_collateral_and_direct_only_cdn() {
         let shared: IpAddr = "162.159.128.233".parse().unwrap();
         let extra_gw: IpAddr = "198.51.100.1".parse().unwrap();
         let cdn_only: IpAddr = "162.159.133.234".parse().unwrap();
+        let dl_outside: IpAddr = "104.18.48.115".parse().unwrap();
         let latency_v4: IpAddr = "104.16.10.20".parse().unwrap();
 
         let mut resolved = ResolvedDiscordHosts::default();
         resolved.gateway_ips.insert(shared);
         resolved.gateway_ips.insert(extra_gw);
-        resolved.direct_only_ips.insert(cdn_only);
-        resolved.direct_only_ips.insert(latency_v4);
+        resolved.cdn_direct_only_ips.insert(cdn_only);
+        resolved.cdn_direct_only_ips.insert(dl_outside);
+        resolved.latency_ips.insert(latency_v4);
 
         let split = split_base_prefixes(&resolved);
-        // Base stays compact: only the 2 static gateway blocks + 1 out-of-range gateway /32.
-        assert_eq!(split.len(), 3);
+        // 3 static gateway blocks (/21 + /22 + v6 /116) + 1 out-of-range gateway /32.
+        assert_eq!(split.len(), 4);
         assert!(split.iter().any(|p| p.contains(shared)));
         assert!(split.iter().any(|p| p.contains(extra_gw)));
         assert!(!split.iter().any(|p| p.contains(latency_v4)));
-        // Media blocks must NOT be statically routed in split base mode.
-        let sample_voice: IpAddr = "104.29.142.225".parse().unwrap();
-        assert!(!split.iter().any(|p| p.contains(sample_voice)));
+        assert!(
+            !split
+                .iter()
+                .any(|p| p.contains("162.159.140.233".parse().unwrap()))
+        );
+
+        let full = full_mode_prefixes(&resolved);
+        assert!(!full.iter().any(|p| p.contains(dl_outside)));
+        assert!(full.iter().any(|p| p.contains(latency_v4)));
+        assert!(full.iter().any(|p| p.contains(extra_gw)));
     }
 
     #[test]

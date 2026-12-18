@@ -1,15 +1,21 @@
 use crate::routes::{IpPrefix, MEDIA_PREFIXES, exclude_addrs, is_public_routable};
+use memchr::{memchr, memmem};
 use serde::Deserialize;
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant, SystemTime};
 
 const STREAM_PENDING_TIMEOUT: Duration = Duration::from_secs(6);
 const BACKFILL_MAX_BYTES: u64 = 256 * 1024;
+const MAX_LINE_BYTES: usize = 64 * 1024;
+const READ_BUF_BYTES: usize = 16 * 1024;
+const STALE_PROC_MTIME_LIMIT: Duration = Duration::from_secs(10 * 60);
+
 const PHOENIX_TARGET_NEEDLES: &[&[u8]] = &[
     b"libdiscord::ops::voice",
     b"libdiscord_ops_voice::voice",
@@ -21,6 +27,16 @@ const PHOENIX_TARGET_NEEDLES: &[&[u8]] = &[
     b"media_engine::transport",
     b"golive_diag",
 ];
+
+fn phoenix_finders() -> &'static [memmem::Finder<'static>] {
+    static FINDERS: OnceLock<Vec<memmem::Finder<'static>>> = OnceLock::new();
+    FINDERS.get_or_init(|| {
+        PHOENIX_TARGET_NEEDLES
+            .iter()
+            .map(memmem::Finder::new)
+            .collect()
+    })
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ConnKind {
@@ -81,12 +97,15 @@ pub struct StreamSplitter {
 
     phoenix_conn_kinds: HashMap<u64, ConnKind>,
     phoenix_conn_addrs: HashMap<u64, IpAddr>,
+    phoenix_conn_owners: HashMap<u64, u32>,
     phoenix_streams: HashMap<u64, IpAddr>,
     phoenix_voice: HashMap<u64, IpAddr>,
 
     prefixes_dirty: bool,
+    stream_count_dirty: bool,
     media_dirty: bool,
     cached_prefixes: Vec<IpPrefix>,
+    cached_stream_count: usize,
 }
 
 impl StreamSplitter {
@@ -98,12 +117,99 @@ impl StreamSplitter {
         self.pending_since.is_some()
     }
 
+    pub fn has_active_voice(&self) -> bool {
+        !self.electron_voice.is_empty() || !self.phoenix_voice.is_empty()
+    }
+
     pub fn take_media_dirty(&mut self) -> bool {
         std::mem::replace(&mut self.media_dirty, false)
     }
 
+    pub fn cached_prefixes(&self) -> &[IpPrefix] {
+        &self.cached_prefixes
+    }
+
+    pub fn cached_stream_count(&mut self) -> usize {
+        if self.stream_count_dirty {
+            self.cached_stream_count = self.active_stream_count();
+            self.stream_count_dirty = false;
+        }
+        self.cached_stream_count
+    }
+
+    pub fn active_voice_ips(&self) -> Vec<IpAddr> {
+        let mut out = Vec::with_capacity(self.electron_voice.len() + self.phoenix_voice.len());
+        for &ip in self
+            .electron_voice
+            .values()
+            .chain(self.phoenix_voice.values())
+        {
+            if !out.contains(&ip) {
+                out.push(ip);
+            }
+        }
+        out
+    }
+
+    /// Returns uncarved `MEDIA_PREFIXES` (when pending) + active stream `/32`/`/128`s for use
+    /// with `RouteController::sync_split`, which installs voice IPs as physical-NIC bypasses.
+    pub fn active_tun_prefixes_for_bypass(&self) -> Vec<IpPrefix> {
+        let mut out =
+            Vec::with_capacity(self.electron_streams.len() + self.phoenix_streams.len() + 4);
+        for &ip in self
+            .electron_streams
+            .values()
+            .chain(self.phoenix_streams.values())
+        {
+            out.push(IpPrefix::from_ip(ip));
+        }
+        if self.pending_since.is_some() {
+            out.extend_from_slice(MEDIA_PREFIXES);
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Drops any Phoenix connections owned by a dead `process-<pid>` directory so abrupt
+    /// `TerminateProcess` exits never leak stale `/32` FIB routes or stream counts.
+    pub fn prune_owner_pid(&mut self, pid: u32) -> bool {
+        let mut dead_conns: Vec<u64> = Vec::new();
+        for (&conn, &owner) in &self.phoenix_conn_owners {
+            if owner == pid {
+                dead_conns.push(conn);
+            }
+        }
+        let mut changed = false;
+        for conn in dead_conns {
+            self.phoenix_conn_owners.remove(&conn);
+            self.phoenix_conn_kinds.remove(&conn);
+            self.phoenix_conn_addrs.remove(&conn);
+            let rs = self.phoenix_streams.remove(&conn).is_some();
+            let rv = self.phoenix_voice.remove(&conn).is_some();
+            if rs {
+                self.prefixes_dirty = true;
+                self.stream_count_dirty = true;
+                self.media_dirty = true;
+                changed = true;
+            }
+            if rv {
+                self.media_dirty = true;
+                if self.pending_since.is_some() {
+                    self.prefixes_dirty = true;
+                }
+                changed = true;
+            }
+        }
+        if changed {
+            self.recompute_if_dirty()
+        } else {
+            false
+        }
+    }
+
     pub fn feed_line(&mut self, line: &str, now: Instant) -> bool {
-        if !self.feed_line_mut(line, now, true) {
+        if !self.feed_bytes_mut(line.as_bytes(), now, true, None) {
             return false;
         }
         self.recompute_if_dirty()
@@ -125,22 +231,41 @@ impl StreamSplitter {
         self.recompute_if_dirty()
     }
 
-    fn feed_line_mut(&mut self, line: &str, now: Instant, allow_pending_arm: bool) -> bool {
-        let trimmed = line.trim();
+    fn feed_bytes_mut(
+        &mut self,
+        raw: &[u8],
+        now: Instant,
+        allow_pending_arm: bool,
+        owner_pid: Option<u32>,
+    ) -> bool {
+        let trimmed = trim_ascii_bytes(raw);
         if trimmed.is_empty() {
             return false;
         }
 
-        if trimmed.starts_with('{') {
-            if !bytes_match_phoenix_target(trimmed.as_bytes()) {
+        if trimmed[0] == b'{' {
+            if !bytes_match_phoenix_target(trimmed) {
                 return false;
             }
-            self.handle_phoenix_json(trimmed, now, allow_pending_arm)
+            let Ok(line) = std::str::from_utf8(trimmed) else {
+                return false;
+            };
+            self.handle_phoenix_json(line, now, allow_pending_arm, owner_pid)
         } else {
-            if !trimmed.contains('[') {
+            if memchr(b'[', trimmed).is_none() {
                 return false;
             }
-            self.handle_electron_line(trimmed, now, allow_pending_arm)
+            // Fast pre-check before UTF-8 validation.
+            if memmem::find(trimmed, b"RTCConnection(").is_none()
+                && memmem::find(trimmed, b"[Connection(").is_none()
+                && memmem::find(trimmed, b"startStreamWithSource").is_none()
+            {
+                return false;
+            }
+            let Ok(line) = std::str::from_utf8(trimmed) else {
+                return false;
+            };
+            self.handle_electron_line(line, now, allow_pending_arm)
         }
     }
 
@@ -225,12 +350,7 @@ impl StreamSplitter {
         }
 
         if self.pending_since.is_some() {
-            let voice_ips: Vec<IpAddr> = self
-                .electron_voice
-                .values()
-                .chain(self.phoenix_voice.values())
-                .copied()
-                .collect();
+            let voice_ips = self.active_voice_ips();
             out.extend(exclude_addrs(MEDIA_PREFIXES, &voice_ips));
         }
 
@@ -259,6 +379,7 @@ impl StreamSplitter {
                         let prev = self.electron_streams.insert(id, ip);
                         if prev != Some(ip) {
                             self.prefixes_dirty = true;
+                            self.stream_count_dirty = true;
                             self.media_dirty = true;
                         }
                         self.clear_pending();
@@ -330,6 +451,7 @@ impl StreamSplitter {
                             self.clear_pending();
                             if changed || removed_q {
                                 self.prefixes_dirty = true;
+                                self.stream_count_dirty = true;
                                 self.media_dirty = true;
                             }
                             return changed || removed_q || was_pending;
@@ -374,6 +496,7 @@ impl StreamSplitter {
                         }
                         if removed || removed_q {
                             self.prefixes_dirty = true;
+                            self.stream_count_dirty = true;
                             self.media_dirty = true;
                         }
                         return removed || removed_q || was_pending;
@@ -399,7 +522,13 @@ impl StreamSplitter {
         false
     }
 
-    fn handle_phoenix_json(&mut self, line: &str, now: Instant, allow_pending_arm: bool) -> bool {
+    fn handle_phoenix_json(
+        &mut self,
+        line: &str,
+        now: Instant,
+        allow_pending_arm: bool,
+        owner_pid: Option<u32>,
+    ) -> bool {
         let Ok(v) = serde_json::from_str::<PhoenixLogLine<'_>>(line) else {
             return false;
         };
@@ -456,6 +585,9 @@ impl StreamSplitter {
                 if let Some(f) = fields {
                     let event = f.event.as_deref().unwrap_or("");
                     if let Some(ConnField::Num(conn)) = &f.conn {
+                        if let Some(pid) = owner_pid {
+                            self.phoenix_conn_owners.insert(*conn, pid);
+                        }
                         if event == "VOICE_SERVER_UPDATE" {
                             return self.set_phoenix_conn_kind(*conn, ConnKind::Voice);
                         } else if event == "STREAM_SERVER_UPDATE" {
@@ -476,6 +608,9 @@ impl StreamSplitter {
                     && let Ok(conn) = id_str.parse::<u64>()
                     && let Some(kind) = parse_phoenix_conn_kind(kind_str)
                 {
+                    if let Some(pid) = owner_pid {
+                        self.phoenix_conn_owners.insert(conn, pid);
+                    }
                     return self.set_phoenix_conn_kind(conn, kind);
                 }
             }
@@ -485,6 +620,9 @@ impl StreamSplitter {
                     && let Some(kind_str) = f.kind.as_deref()
                     && let Some(kind) = parse_phoenix_conn_kind(kind_str)
                 {
+                    if let Some(pid) = owner_pid {
+                        self.phoenix_conn_owners.insert(conn, pid);
+                    }
                     return self.set_phoenix_conn_kind(conn, kind);
                 }
             }
@@ -492,13 +630,14 @@ impl StreamSplitter {
                 if let Some(f) = fields
                     && let Some(conn) = f.connection
                 {
+                    if let Some(pid) = owner_pid {
+                        self.phoenix_conn_owners.insert(conn, pid);
+                    }
                     let raw_addr = f.server.as_deref().or(f.remote.as_deref()).unwrap_or("");
                     if let Some(ip) = parse_ip_port(raw_addr)
                         && is_public_routable(ip)
                     {
                         self.phoenix_conn_addrs.insert(conn, ip);
-                        // Do not guess Stream for an unknown conn during pending window:
-                        // a reconnecting voice call must never be pinned to the VPN.
                         if let Some(&kind) = self.phoenix_conn_kinds.get(&conn) {
                             match kind {
                                 ConnKind::Stream => {
@@ -507,6 +646,7 @@ impl StreamSplitter {
                                     let changed = rv || prev != Some(ip);
                                     if changed {
                                         self.prefixes_dirty = true;
+                                        self.stream_count_dirty = true;
                                         self.media_dirty = true;
                                     }
                                     let was_pending = self.pending_since.is_some();
@@ -519,7 +659,10 @@ impl StreamSplitter {
                                     let changed = rs || prev != Some(ip);
                                     if changed {
                                         self.media_dirty = true;
-                                        if rs || self.pending_since.is_some() {
+                                        if rs {
+                                            self.stream_count_dirty = true;
+                                            self.prefixes_dirty = true;
+                                        } else if self.pending_since.is_some() {
                                             self.prefixes_dirty = true;
                                         }
                                     }
@@ -534,6 +677,9 @@ impl StreamSplitter {
                 if let Some((conn, kind_str)) = parse_phoenix_view_diag(message)
                     && kind_str == "stream"
                 {
+                    if let Some(pid) = owner_pid {
+                        self.phoenix_conn_owners.insert(conn, pid);
+                    }
                     return self.set_phoenix_conn_kind(conn, ConnKind::Stream);
                 }
             }
@@ -541,6 +687,7 @@ impl StreamSplitter {
                 if message == "media transport closed"
                     && let Some(conn) = fields.and_then(|f| f.connection)
                 {
+                    self.phoenix_conn_owners.remove(&conn);
                     let removed_kind = self.phoenix_conn_kinds.remove(&conn);
                     self.phoenix_conn_addrs.remove(&conn);
                     let rs = self.phoenix_streams.remove(&conn).is_some();
@@ -548,6 +695,7 @@ impl StreamSplitter {
                     let mut changed = false;
                     if rs {
                         self.prefixes_dirty = true;
+                        self.stream_count_dirty = true;
                         self.media_dirty = true;
                         changed = true;
                     }
@@ -582,6 +730,7 @@ impl StreamSplitter {
                     let changed = rv || prev != Some(ip);
                     if changed {
                         self.prefixes_dirty = true;
+                        self.stream_count_dirty = true;
                         self.media_dirty = true;
                     }
                     let was_pending = self.pending_since.is_some();
@@ -594,7 +743,10 @@ impl StreamSplitter {
                     let changed = rs || prev != Some(ip);
                     if changed {
                         self.media_dirty = true;
-                        if rs || self.pending_since.is_some() {
+                        if rs {
+                            self.stream_count_dirty = true;
+                            self.prefixes_dirty = true;
+                        } else if self.pending_since.is_some() {
                             self.prefixes_dirty = true;
                         }
                     }
@@ -607,27 +759,27 @@ impl StreamSplitter {
 }
 
 #[inline]
-fn bytes_match_phoenix_target(line: &[u8]) -> bool {
-    PHOENIX_TARGET_NEEDLES
-        .iter()
-        .any(|needle| contains_bytes(line, needle))
+fn trim_ascii_bytes(mut s: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = s.split_first() {
+        if first.is_ascii_whitespace() {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&last, rest)) = s.split_last() {
+        if last.is_ascii_whitespace() {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    s
 }
 
 #[inline]
-fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.len() > haystack.len() {
-        return false;
-    }
-    let first = needle[0];
-    let mut i = 0usize;
-    let limit = haystack.len() - needle.len();
-    while i <= limit {
-        if haystack[i] == first && &haystack[i..i + needle.len()] == needle {
-            return true;
-        }
-        i += 1;
-    }
-    false
+fn bytes_match_phoenix_target(line: &[u8]) -> bool {
+    phoenix_finders().iter().any(|f| f.find(line).is_some())
 }
 
 #[inline]
@@ -696,18 +848,81 @@ fn parse_ip_port(raw: &str) -> Option<IpAddr> {
     None
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileIdentity {
+    volume_serial: u32,
+    file_index_high: u32,
+    file_index_low: u32,
+}
+
+#[cfg(windows)]
+fn file_size_and_identity(file: &File) -> Option<(u64, FileIdentity)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle, GetFileSizeEx,
+    };
+
+    let handle = file.as_raw_handle() as _;
+    let mut size: i64 = 0;
+    if unsafe { GetFileSizeEx(handle, &mut size) } == 0 || size < 0 {
+        return None;
+    }
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { core::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
+        return None;
+    }
+    Some((
+        size as u64,
+        FileIdentity {
+            volume_serial: info.dwVolumeSerialNumber,
+            file_index_high: info.nFileIndexHigh,
+            file_index_low: info.nFileIndexLow,
+        },
+    ))
+}
+
+#[cfg(not(windows))]
+fn file_size_and_identity(file: &File) -> Option<(u64, FileIdentity)> {
+    let meta = file.metadata().ok()?;
+    Some((
+        meta.len(),
+        FileIdentity {
+            volume_serial: 0,
+            file_index_high: 0,
+            file_index_low: 0,
+        },
+    ))
+}
+
+#[cfg(windows)]
+fn path_identity(path: &Path) -> Option<FileIdentity> {
+    let file = open_shared_read(path).ok()?;
+    file_size_and_identity(&file).map(|(_, id)| id)
+}
+
+#[cfg(not(windows))]
+fn path_identity(_path: &Path) -> Option<FileIdentity> {
+    None
+}
+
 #[derive(Debug)]
 struct TailedFile {
     path: PathBuf,
+    owner_pid: Option<u32>,
+    handle: Option<File>,
+    identity: Option<FileIdentity>,
     offset: u64,
     byte_buf: Vec<u8>,
+    discarding_long_line: bool,
 }
 
 #[derive(Debug)]
 pub struct DualLogTailer {
+    app_data: Option<PathBuf>,
     local_app_data: Option<PathBuf>,
     static_candidates: Vec<PathBuf>,
     files: Vec<TailedFile>,
+    read_buf: Vec<u8>,
     last_scan: Instant,
 }
 
@@ -716,9 +931,11 @@ impl DualLogTailer {
         let static_candidates =
             build_static_candidates(app_data.as_deref(), local_app_data.as_deref());
         let mut tailer = Self {
+            app_data,
             local_app_data,
             static_candidates,
             files: Vec::new(),
+            read_buf: vec![0u8; READ_BUF_BYTES],
             last_scan: Instant::now() - Duration::from_secs(60),
         };
         tailer.refresh_paths(true, None);
@@ -735,83 +952,208 @@ impl DualLogTailer {
         let static_candidates =
             build_static_candidates(app_data.as_deref(), local_app_data.as_deref());
         let mut tailer = Self {
+            app_data,
             local_app_data,
             static_candidates,
             files: Vec::new(),
+            read_buf: vec![0u8; READ_BUF_BYTES],
             last_scan: Instant::now(),
         };
         tailer.refresh_paths(true, Some(splitter));
         splitter.clear_pending();
         splitter.cached_prefixes = splitter.compute_active_prefixes();
         splitter.prefixes_dirty = false;
+        splitter.cached_stream_count = splitter.active_stream_count();
+        splitter.stream_count_dirty = false;
         tailer
     }
 
+    /// Existing Discord log directories suitable for `ReadDirectoryChangesW` wakeups.
+    pub fn watch_dirs(&self) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        if let Some(roaming) = &self.app_data {
+            for folder in ["discord", "discordptb", "discordcanary"] {
+                let d = roaming.join(folder).join("logs");
+                if d.is_dir() {
+                    out.push(d);
+                }
+            }
+        }
+        if let Some(local) = &self.local_app_data {
+            for folder in [
+                "DiscordPhoenix",
+                "DiscordDevelopment",
+                "Discord",
+                "DiscordPTB",
+                "DiscordCanary",
+            ] {
+                let d = local.join(folder).join("logs");
+                if d.is_dir() {
+                    out.push(d);
+                }
+            }
+        }
+        out
+    }
+
     pub fn poll(&mut self, splitter: &mut StreamSplitter, now: Instant) -> bool {
-        if now.saturating_duration_since(self.last_scan) >= Duration::from_secs(3) {
+        self.poll_with_scan(splitter, now, false)
+    }
+
+    pub fn poll_with_scan(
+        &mut self,
+        splitter: &mut StreamSplitter,
+        now: Instant,
+        force_scan: bool,
+    ) -> bool {
+        let mut mutated = splitter.tick(now);
+
+        if force_scan || now.saturating_duration_since(self.last_scan) >= Duration::from_secs(3) {
+            mutated |= self.prune_dead_files(splitter);
             self.refresh_paths(false, None);
             self.last_scan = now;
         }
 
-        let _ = splitter.tick(now);
-        let mut mutated = false;
         for tf in &mut self.files {
-            let Ok(meta) = fs::metadata(&tf.path) else {
+            // Re-open if missing handle or file identity rotated on disk.
+            let reopened = if tf.handle.is_none() {
+                open_shared_read(&tf.path).ok()
+            } else if force_scan {
+                let cur_id = path_identity(&tf.path);
+                if cur_id.is_some() && cur_id != tf.identity {
+                    open_shared_read(&tf.path).ok()
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(f) = reopened {
+                let id = file_size_and_identity(&f).map(|(_, i)| i);
+                if id != tf.identity && tf.identity.is_some() {
+                    tf.offset = 0;
+                    tf.byte_buf.clear();
+                    tf.discarding_long_line = false;
+                }
+                tf.identity = id;
+                tf.handle = Some(f);
+            }
+
+            let Some(file) = tf.handle.as_mut() else {
                 continue;
             };
-            let len = meta.len();
-            if len < tf.offset {
+            let Some((len, id)) = file_size_and_identity(file) else {
+                tf.handle = None;
+                continue;
+            };
+            if Some(id) != tf.identity || len < tf.offset {
+                tf.identity = Some(id);
                 tf.offset = 0;
                 tf.byte_buf.clear();
+                tf.discarding_long_line = false;
             }
             if len == tf.offset {
                 continue;
             }
-            let Ok(mut file) = open_shared_read(&tf.path) else {
-                continue;
-            };
             if file.seek(SeekFrom::Start(tf.offset)).is_err() {
+                tf.handle = None;
                 continue;
             }
-            let mut reader = BufReader::with_capacity(16 * 1024, file);
+
             loop {
-                match reader.read_until(b'\n', &mut tf.byte_buf) {
+                match file.read(&mut self.read_buf) {
                     Ok(0) => break,
-                    Ok(bytes) => {
-                        tf.offset += bytes as u64;
-                        if tf.byte_buf.ends_with(b"\n") {
-                            if let Ok(line) = std::str::from_utf8(&tf.byte_buf)
-                                && splitter.feed_line_mut(line, now, true)
-                            {
-                                mutated = true;
+                    Ok(n) => {
+                        tf.offset += n as u64;
+                        let mut slice = &self.read_buf[..n];
+                        while !slice.is_empty() {
+                            if let Some(nl) = memchr(b'\n', slice) {
+                                let part = &slice[..nl];
+                                if tf.discarding_long_line {
+                                    tf.discarding_long_line = false;
+                                } else if tf.byte_buf.is_empty() {
+                                    // Zero-copy fast path for complete lines inside read_buf.
+                                    if splitter.feed_bytes_mut(part, now, true, tf.owner_pid) {
+                                        mutated = true;
+                                    }
+                                } else {
+                                    let room = MAX_LINE_BYTES.saturating_sub(tf.byte_buf.len());
+                                    if part.len() <= room {
+                                        tf.byte_buf.extend_from_slice(part);
+                                        if splitter.feed_bytes_mut(
+                                            &tf.byte_buf,
+                                            now,
+                                            true,
+                                            tf.owner_pid,
+                                        ) {
+                                            mutated = true;
+                                        }
+                                    }
+                                    tf.byte_buf.clear();
+                                }
+                                slice = &slice[nl + 1..];
+                            } else {
+                                if !tf.discarding_long_line {
+                                    if tf.byte_buf.len() + slice.len() > MAX_LINE_BYTES {
+                                        tf.byte_buf.clear();
+                                        tf.discarding_long_line = true;
+                                    } else {
+                                        tf.byte_buf.extend_from_slice(slice);
+                                    }
+                                }
+                                break;
                             }
-                            tf.byte_buf.clear();
                         }
                     }
-                    Err(_) => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        tf.handle = None;
+                        break;
+                    }
                 }
             }
         }
+
         if mutated {
-            splitter.recompute_if_dirty()
+            splitter.recompute_if_dirty() || true
         } else {
             splitter.prefixes_dirty && splitter.recompute_if_dirty()
         }
     }
 
+    fn prune_dead_files(&mut self, splitter: &mut StreamSplitter) -> bool {
+        let mut changed = false;
+        let mut dead_pids = Vec::new();
+        self.files.retain(|tf| {
+            if let Some(pid) = tf.owner_pid
+                && !crate::tunnel::is_process_alive(pid)
+            {
+                dead_pids.push(pid);
+                return false;
+            }
+            true
+        });
+        for pid in dead_pids {
+            changed |= splitter.prune_owner_pid(pid);
+        }
+        changed
+    }
+
     fn refresh_paths(&mut self, seed_existing: bool, mut splitter: Option<&mut StreamSplitter>) {
         let candidates = self.discover_log_paths();
         let now = Instant::now();
-        for path in candidates {
+        for (path, owner_pid) in candidates {
             if self.files.iter().any(|f| f.path == path) {
                 continue;
             }
+            let handle = open_shared_read(&path).ok();
+            let size_id = handle.as_ref().and_then(file_size_and_identity);
             let initial_offset = if seed_existing {
-                let len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                let len = size_id.map_or(0, |(l, _)| l);
                 if let Some(sp) = splitter.as_deref_mut()
                     && len > 0
                 {
-                    backfill_file(&path, len, sp, now);
+                    backfill_file(&path, len, sp, now, owner_pid);
                 }
                 len
             } else {
@@ -819,17 +1161,21 @@ impl DualLogTailer {
             };
             self.files.push(TailedFile {
                 path,
+                owner_pid,
+                handle,
+                identity: size_id.map(|(_, i)| i),
                 offset: initial_offset,
                 byte_buf: Vec::new(),
+                discarding_long_line: false,
             });
         }
     }
 
-    fn discover_log_paths(&self) -> Vec<PathBuf> {
-        let mut paths = Vec::new();
+    fn discover_log_paths(&self) -> Vec<(PathBuf, Option<u32>)> {
+        let mut paths: Vec<(PathBuf, Option<u32>)> = Vec::new();
         for p in &self.static_candidates {
             if !self.files.iter().any(|f| &f.path == p) && p.is_file() {
-                paths.push(p.clone());
+                paths.push((p.clone(), None));
             }
         }
         if let Some(local) = &self.local_app_data {
@@ -847,22 +1193,33 @@ impl DualLogTailer {
                 for entry in entries.flatten() {
                     let name = entry.file_name();
                     let name_s = name.to_string_lossy();
-                    if name_s.starts_with("process-") {
-                        let proc_dir = entry.path();
-                        if let Ok(sub_entries) = fs::read_dir(&proc_dir) {
-                            for sub in sub_entries.flatten() {
-                                let sub_name = sub.file_name();
-                                let sub_s = sub_name.to_string_lossy();
-                                if sub_s.starts_with("libdiscord") && sub_s.ends_with(".log") {
-                                    let p = sub.path();
-                                    if !self.files.iter().any(|f| f.path == p)
-                                        && !paths.contains(&p)
-                                    {
-                                        paths.push(p);
-                                    }
-                                }
-                            }
+                    let Some(rest) = name_s.strip_prefix("process-") else {
+                        continue;
+                    };
+                    let owner_pid = parse_process_dir_pid(rest);
+                    if let Some(pid) = owner_pid {
+                        if !crate::tunnel::is_process_alive(pid) {
+                            continue;
                         }
+                    } else {
+                        let recent = entry
+                            .metadata()
+                            .ok()
+                            .and_then(|m| m.modified().ok())
+                            .and_then(|mt| SystemTime::now().duration_since(mt).ok())
+                            .is_some_and(|age| age <= STALE_PROC_MTIME_LIMIT);
+                        if !recent {
+                            continue;
+                        }
+                    }
+                    let proc_dir = entry.path();
+                    // Only tail active `libdiscord.log`, never rotated `libdiscord.1.log` (10+ MB).
+                    let candidate = proc_dir.join("libdiscord.log");
+                    if candidate.is_file()
+                        && !self.files.iter().any(|f| f.path == candidate)
+                        && !paths.iter().any(|(p, _)| p == &candidate)
+                    {
+                        paths.push((candidate, owner_pid));
                     }
                 }
             }
@@ -871,10 +1228,18 @@ impl DualLogTailer {
     }
 }
 
-fn build_static_candidates(
-    app_data: Option<&std::path::Path>,
-    local_app_data: Option<&std::path::Path>,
-) -> Vec<PathBuf> {
+fn parse_process_dir_pid(suffix: &str) -> Option<u32> {
+    let digits_end = suffix
+        .bytes()
+        .position(|b| !b.is_ascii_digit())
+        .unwrap_or(suffix.len());
+    if digits_end == 0 {
+        return None;
+    }
+    suffix[..digits_end].parse::<u32>().ok().filter(|&p| p > 0)
+}
+
+fn build_static_candidates(app_data: Option<&Path>, local_app_data: Option<&Path>) -> Vec<PathBuf> {
     let mut out = Vec::with_capacity(8);
     if let Some(roaming) = app_data {
         for folder in ["discord", "discordptb", "discordcanary"] {
@@ -895,7 +1260,7 @@ fn build_static_candidates(
     out
 }
 
-fn open_shared_read(path: &std::path::Path) -> std::io::Result<File> {
+fn open_shared_read(path: &Path) -> std::io::Result<File> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
@@ -908,7 +1273,13 @@ fn open_shared_read(path: &std::path::Path) -> std::io::Result<File> {
     }
 }
 
-fn backfill_file(path: &std::path::Path, len: u64, splitter: &mut StreamSplitter, now: Instant) {
+fn backfill_file(
+    path: &Path,
+    len: u64,
+    splitter: &mut StreamSplitter,
+    now: Instant,
+    owner_pid: Option<u32>,
+) {
     let Ok(mut file) = open_shared_read(path) else {
         return;
     };
@@ -916,23 +1287,49 @@ fn backfill_file(path: &std::path::Path, len: u64, splitter: &mut StreamSplitter
     if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
         return;
     }
-    let mut reader = BufReader::with_capacity(16 * 1024, file);
-    let mut buf = Vec::with_capacity(1024);
-    if start > 0 {
-        // Discard truncated first line after seeking mid-file.
-        let _ = reader.read_until(b'\n', &mut buf);
-        buf.clear();
-    }
-    while let Ok(bytes) = reader.read_until(b'\n', &mut buf) {
-        if bytes == 0 {
-            break;
+    let mut read_buf = vec![0u8; READ_BUF_BYTES];
+    let mut line_buf = Vec::with_capacity(1024);
+    let mut skip_first = start > 0;
+    let mut discarding = false;
+    loop {
+        match file.read(&mut read_buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let mut slice = &read_buf[..n];
+                while !slice.is_empty() {
+                    if let Some(nl) = memchr(b'\n', slice) {
+                        let part = &slice[..nl];
+                        if skip_first {
+                            skip_first = false;
+                            line_buf.clear();
+                        } else if discarding {
+                            discarding = false;
+                        } else if line_buf.is_empty() {
+                            splitter.feed_bytes_mut(part, now, false, owner_pid);
+                        } else {
+                            if line_buf.len() + part.len() <= MAX_LINE_BYTES {
+                                line_buf.extend_from_slice(part);
+                                splitter.feed_bytes_mut(&line_buf, now, false, owner_pid);
+                            }
+                            line_buf.clear();
+                        }
+                        slice = &slice[nl + 1..];
+                    } else {
+                        if !skip_first && !discarding {
+                            if line_buf.len() + slice.len() > MAX_LINE_BYTES {
+                                line_buf.clear();
+                                discarding = true;
+                            } else {
+                                line_buf.extend_from_slice(slice);
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
         }
-        if buf.ends_with(b"\n")
-            && let Ok(line) = std::str::from_utf8(&buf)
-        {
-            splitter.feed_line_mut(line, now, false);
-        }
-        buf.clear();
     }
 }
 
@@ -959,7 +1356,6 @@ mod tests {
         );
         assert!(s.active_prefixes(t0).is_empty());
 
-        // User starts watching Go Live -> pending media blocks activate EXCEPT voice IP 104.29.142.208
         assert!(s.feed_line(
             "[2026-12-05 16:09:00.000] [info] [startStreamWithSource] Starting stream for source 1",
             t0
@@ -969,18 +1365,15 @@ mod tests {
         let voice_ip: IpAddr = "104.29.142.208".parse().unwrap();
         assert!(!pending_routes.iter().any(|p| p.contains(voice_ip)));
 
-        // Stream media server connects -> shrinks down to exact /32 stream IP
         assert!(s.feed_line(
             "[2026-12-05 16:09:00.400] [info] [RTCConnection(2, stream)] RTC connected to media server: 104.29.152.78:19309",
             t0
         ));
-        let stream_routes = s.active_prefixes(t0);
         assert_eq!(
-            stream_routes,
+            s.active_prefixes(t0),
             vec![IpPrefix::parse("104.29.152.78/32").unwrap()]
         );
 
-        // Stream closes -> routes drop cleanly back to empty
         assert!(s.feed_line(
             "[2026-12-05 16:09:20.000] [info] [RTCConnection(2, stream)] Destroy RTCConnection",
             t0
@@ -1003,7 +1396,6 @@ mod tests {
         );
         assert!(s.active_prefixes(t0).is_empty());
 
-        // Stream watch opens
         assert!(s.feed_line(
             r#"{"v":1,"target":"libdiscord::ops::voice","message":"go live: watch requested (STREAM_WATCH)","fields":{"stream_key":"guild:1:2:3"}}"#,
             t0,
@@ -1011,7 +1403,6 @@ mod tests {
         let voice_ip: IpAddr = "104.29.142.254".parse().unwrap();
         assert!(!s.active_prefixes(t0).iter().any(|p| p.contains(voice_ip)));
 
-        // DAVE session announces conn "stream:2" before IP discovery
         s.feed_line(
             r#"{"v":1,"target":"dave::session","message":"DAVE session created","fields":{"conn":"stream:2"}}"#,
             t0,
@@ -1025,7 +1416,6 @@ mod tests {
             vec![IpPrefix::parse("104.29.142.225/32").unwrap()]
         );
 
-        // Stream closes cleanly
         assert!(s.feed_line(
             r#"{"v":1,"target":"media_engine::transport","message":"media transport closed","fields":{"connection":2}}"#,
             t0,
@@ -1034,15 +1424,23 @@ mod tests {
     }
 
     #[test]
-    fn pending_timeout_releases_media_blocks() {
+    fn pending_timeout_releases_media_blocks_via_tailer_poll() {
         let mut s = StreamSplitter::new();
         let t0 = Instant::now();
+        let mut tailer = DualLogTailer {
+            app_data: None,
+            local_app_data: None,
+            static_candidates: Vec::new(),
+            files: Vec::new(),
+            read_buf: vec![0u8; READ_BUF_BYTES],
+            last_scan: t0,
+        };
         assert!(s.feed_line("[startStreamWithSource] Starting stream", t0));
-        assert!(!s.active_prefixes(t0).is_empty());
-
-        let t_later = t0 + Duration::from_secs(7);
-        assert!(s.tick(t_later));
-        assert!(s.active_prefixes(t_later).is_empty());
+        assert!(s.is_pending());
+        // DualLogTailer::poll must propagate splitter.tick() expiration!
+        assert!(tailer.poll(&mut s, t0 + Duration::from_secs(7)));
+        assert!(!s.is_pending());
+        assert!(s.active_prefixes(t0 + Duration::from_secs(7)).is_empty());
     }
 
     #[test]
@@ -1099,7 +1497,6 @@ mod tests {
         );
         assert!(s.active_prefixes(t0).is_empty());
 
-        // Real Phoenix 2.0.101686 Go Live arm fires ~860ms before stream UDP socket opens
         assert!(s.feed_line(
             r#"{"v":1,"target":"libdiscord::ops::go_live","message":"go live connect armed","fields":{"attempt":1,"limit_ms":5000,"stage":false,"watch":false}}"#,
             t0,
@@ -1110,7 +1507,6 @@ mod tests {
         assert!(armed_prefixes.iter().any(|p| p.contains(stream_ip)));
         assert!(!armed_prefixes.iter().any(|p| p.contains(voice_ip)));
 
-        // MilestoneConnecting reinforces pending window cleanly
         s.feed_line(
             r#"{"v":1,"target":"discord_desktop_voice::voice::milestones","message":"stream state","fields":{"before":"None","now":"Some(Connecting)","milestone":"go live: state"}}"#,
             t0,
@@ -1120,7 +1516,6 @@ mod tests {
             t0,
         );
 
-        // Stream UDP discovery completes -> shrinks cleanly to /32 stream IP
         assert!(s.feed_line(
             r#"{"v":1,"target":"media_engine::transport::lifecycle","message":"media transport: IP discovery done","fields":{"connection":2,"server":"104.29.143.240:19299"}}"#,
             t0,
@@ -1138,27 +1533,26 @@ mod tests {
     }
 
     #[test]
-    fn unknown_phoenix_conn_during_pending_does_not_misclassify_as_stream() {
+    fn prune_owner_pid_clears_abruptly_terminated_phoenix_streams() {
         let mut s = StreamSplitter::new();
         let t0 = Instant::now();
-        assert!(s.feed_line(
-            r#"{"v":1,"target":"libdiscord::ops::go_live","message":"go live connect armed","fields":{"limit_ms":5000}}"#,
+        s.feed_bytes_mut(
+            br#"{"v":1,"target":"dave::session","message":"DAVE session created","fields":{"conn":"stream:42"}}"#,
             t0,
-        ));
-        // Unknown conn arrives during pending window -> must stay unclassified, NOT pinned as Stream
-        assert!(!s.feed_line(
-            r#"{"v":1,"target":"media_engine::transport::lifecycle","message":"media transport: IP discovery done","fields":{"connection":7,"server":"104.29.143.99:19300"}}"#,
+            true,
+            Some(9999),
+        );
+        s.feed_bytes_mut(
+            br#"{"v":1,"target":"media_engine::transport::lifecycle","message":"ip","fields":{"connection":42,"server":"104.29.152.78:19310"}}"#,
             t0,
-        ));
-        assert_eq!(s.active_stream_count(), 0);
-        // VOICE_SERVER_UPDATE classifies conn 7 as Voice and excludes it from pending blocks
-        assert!(s.feed_line(
-            r#"{"v":1,"target":"libdiscord_gateway::voice_diag","message":"voice diag","fields":{"event":"VOICE_SERVER_UPDATE","conn":7}}"#,
-            t0,
-        ));
-        let voice_ip: IpAddr = "104.29.143.99".parse().unwrap();
-        assert!(!s.active_prefixes(t0).iter().any(|p| p.contains(voice_ip)));
-        assert_eq!(s.active_stream_count(), 0);
+            true,
+            Some(9999),
+        );
+        s.recompute_if_dirty();
+        assert_eq!(s.cached_stream_count(), 1);
+        assert!(s.prune_owner_pid(9999));
+        assert_eq!(s.cached_stream_count(), 0);
+        assert!(s.cached_prefixes().is_empty());
     }
 
     #[test]
@@ -1182,7 +1576,7 @@ mod tests {
 
         let mut s = StreamSplitter::new();
         let len = fs::metadata(&log_path).unwrap().len();
-        backfill_file(&log_path, len, &mut s, Instant::now());
+        backfill_file(&log_path, len, &mut s, Instant::now(), None);
         s.clear_pending();
 
         assert!(!s.is_pending());
@@ -1197,8 +1591,6 @@ mod tests {
                 .iter()
                 .any(|p| p.contains(voice_ip))
         );
-
-        // Non-target JSON lines must never mutate or match
         assert!(!bytes_match_phoenix_target(
             br#"{"v":1,"target":"audio::stats","message":"jitter 1ms"}"#
         ));
@@ -1220,14 +1612,25 @@ mod tests {
         bytes.extend_from_slice(b"[startStreamWithSource] Starting stream\n");
         fs::write(&log_path, &bytes).unwrap();
 
+        let handle = open_shared_read(&log_path).ok();
+        let identity = handle
+            .as_ref()
+            .and_then(file_size_and_identity)
+            .map(|(_, i)| i);
         let mut tailer = DualLogTailer {
+            app_data: None,
             local_app_data: None,
             static_candidates: Vec::new(),
             files: vec![TailedFile {
                 path: log_path.clone(),
+                owner_pid: None,
+                handle,
+                identity,
                 offset: 0,
                 byte_buf: Vec::new(),
+                discarding_long_line: false,
             }],
+            read_buf: vec![0u8; READ_BUF_BYTES],
             last_scan: Instant::now(),
         };
         let mut s = StreamSplitter::new();

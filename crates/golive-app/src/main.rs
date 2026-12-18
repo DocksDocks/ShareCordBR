@@ -8,17 +8,16 @@ mod embedded_runtime;
 mod ui;
 
 use golive_core::discord::{TargetMode, collect_routing_targets, discover_installations};
-use golive_core::proton::load_saved_proton_session_summary;
-use golive_core::routes::RoutingMode;
-use golive_core::settings::{
-    AppSettings, data_dir, embedded_runtime_dir, load_settings, resolve_singbox_assets,
-};
+use golive_core::proton::proton_session_path;
+use golive_core::routes::{RoutingMode, resolve_discord_hosts_cached};
+use golive_core::settings::{AppSettings, data_dir, load_settings, resolve_singbox_assets_in};
 use golive_core::tunnel::{
-    DaemonArgs, DaemonStatus, build_and_validate_config, cleanup_stale_runtime, read_daemon_status,
-    run_tunnel_daemon, status_file_path, stop_tunnel,
+    DaemonArgs, DaemonStatus, build_and_validate_config, cleanup_stale_runtime_unchecked,
+    is_daemon_process_alive, read_daemon_status, run_tunnel_daemon, signal_tunnel_stop_fast,
+    status_file_path, stop_tunnel,
 };
 use golive_core::wireguard::{
-    discover_download_confs, find_newest_valid_download_conf, load_profile_file,
+    discover_confs_in_limited, find_newest_valid_conf_in, load_profile_file,
 };
 use rune::{
     App, AppSpec, CloseResponse, Label, QuitReason, QuitResponse, Titlebar, Tray, TrayEvent,
@@ -36,7 +35,6 @@ use ui::{
 };
 
 const APP_ID: &str = "br.com.sharecordbr.app";
-const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon-256.png");
 const DOWNLOADS_WATCH_TTL_MS: u64 = 10 * 60 * 1000;
 static STOP_POLLER: AtomicBool = AtomicBool::new(false);
 
@@ -45,8 +43,17 @@ fn file_meta_stamp(path: &Path) -> Option<(u64, SystemTime)> {
     Some((meta.len(), meta.modified().ok()?))
 }
 
-fn dir_mtime(path: &Path) -> Option<SystemTime> {
-    fs::metadata(path).ok()?.modified().ok()
+fn daemon_status_visual_eq(a: &Option<DaemonStatus>, b: &Option<DaemonStatus>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            x.active == y.active
+                && x.active_stream_routes == y.active_stream_routes
+                && x.endpoint == y.endpoint
+                && x.error == y.error
+        }
+        _ => false,
+    }
 }
 
 fn now_unix_ms() -> u64 {
@@ -88,6 +95,7 @@ fn run_cli_fast_paths(args: &[String]) -> Option<i32> {
         };
         let endpoint = parse_flag_value(args, "--endpoint").unwrap_or_default();
         let peer_ip = parse_flag_value(args, "--peer-ip").and_then(|s| s.parse().ok());
+        let run_id = parse_flag_value(args, "--run-id").unwrap_or_default();
 
         return Some(
             match run_tunnel_daemon(DaemonArgs {
@@ -98,6 +106,7 @@ fn run_cli_fast_paths(args: &[String]) -> Option<i32> {
                 manifest_path,
                 endpoint,
                 peer_ip,
+                run_id,
             }) {
                 Ok(()) => 0,
                 Err(err) => {
@@ -116,19 +125,24 @@ fn run_cli_fast_paths(args: &[String]) -> Option<i32> {
                 return Some(1);
             }
         };
-        if let Err(e) = embedded_runtime::ensure_extracted_strict(&dir) {
-            eprintln!("Embedded runtime extraction failed: {e}");
-            return Some(1);
-        }
-        let assets = match resolve_singbox_assets() {
+        let extracted_stamp = match embedded_runtime::ensure_extracted_strict(&dir) {
+            Ok(st) => st,
+            Err(e) => {
+                eprintln!("Embedded runtime extraction failed: {e}");
+                return Some(1);
+            }
+        };
+        let assets = match resolve_singbox_assets_in(&dir, cfg!(feature = "embed-runtime")) {
             Ok(a) => a,
             Err(e) => {
                 eprintln!("{e}");
                 return Some(1);
             }
         };
-        let embedded_exe = embedded_runtime_dir(&dir).join("sing-box.exe");
-        let already_verified = cfg!(feature = "embed-runtime") && assets.exe_path == embedded_exe;
+        let already_verified = cfg!(feature = "embed-runtime")
+            && extracted_stamp
+                .as_ref()
+                .is_some_and(|st| st.exe_path == assets.exe_path);
         if !already_verified
             && let Err(e) =
                 golive_core::singbox::verify_singbox_binary(&assets.exe_path, &assets.manifest_path)
@@ -194,10 +208,15 @@ fn run_cli_fast_paths(args: &[String]) -> Option<i32> {
             "WireGuard profile OK: endpoint={}, ipv6_tunnel={}, mtu={}",
             sum.endpoint_display, sum.has_ipv6, sum.effective_mtu
         );
-        if let Ok(dir) = data_dir() {
-            let _ = embedded_runtime::ensure_extracted(&dir);
+        let dir = data_dir().ok();
+        if let Some(d) = dir.as_deref() {
+            let _ = embedded_runtime::ensure_extracted(d);
         }
-        let assets = match resolve_singbox_assets() {
+        let assets = match dir
+            .as_deref()
+            .map(|d| resolve_singbox_assets_in(d, cfg!(feature = "embed-runtime")))
+            .unwrap_or_else(golive_core::settings::resolve_singbox_assets)
+        {
             Ok(a) => a,
             Err(e) => {
                 eprintln!("{e}");
@@ -241,13 +260,35 @@ fn on_quit_request(s: &mut AppState, _reason: QuitReason, _tx: &mut Tx) -> QuitR
 fn on_quit(s: &mut AppState, _tx: &mut Tx) {
     STOP_POLLER.store(true, Ordering::Release);
     s.poller_wake.notify();
-    if !s.headless && s.is_tunnel_active() {
-        let _ = stop_tunnel(&s.data_dir);
+    s.cancel_connect.store(true, Ordering::Release);
+    s.captcha_handle.request_close();
+    if !s.headless {
+        if s.busy && !s.busy_disconnecting {
+            signal_tunnel_stop_fast(&s.data_dir);
+        } else if s.is_tunnel_active() && !s.busy_disconnecting {
+            let _ = stop_tunnel(&s.data_dir);
+        }
     }
 }
 
 fn default_app_state() -> AppState {
     AppState::new(true)
+}
+
+struct PrewarmData {
+    boot_dir: PathBuf,
+    settings: AppSettings,
+    status: Option<DaemonStatus>,
+    extracted_stamp: Option<embedded_runtime::ExtractedStamp>,
+    wg_summary: Option<golive_core::wireguard::WireGuardSummary>,
+}
+
+struct StartupSnapshot {
+    dir: PathBuf,
+    initial_status: Option<DaemonStatus>,
+    custom_phoenix_exe: Option<PathBuf>,
+    has_active_profile: bool,
+    needs_singbox_verify: bool,
 }
 
 fn main() {
@@ -256,8 +297,12 @@ fn main() {
         std::process::exit(code);
     }
 
-    rune::ensure_el_hooks();
     let headless = rune::is_headless();
+    if !headless && !rune::single_instance(APP_ID) {
+        return;
+    }
+
+    rune::ensure_el_hooks();
     rune::set_app_id(APP_ID);
     rune::set_labels(|label| match label {
         Label::Minimize => Some("Minimizar".into()),
@@ -273,26 +318,9 @@ fn main() {
         _ => None,
     });
 
-    let mut boot_dir = PathBuf::new();
-    let mut boot_settings = AppSettings::default();
-    let mut boot_status: Option<DaemonStatus> = None;
-    let mut boot_singbox_ready = false;
     if !headless {
-        if !rune::single_instance(APP_ID) {
-            return;
-        }
-        if let Err(err) = rune::set_app_icon(APP_ICON_PNG.to_vec()) {
-            eprintln!("window icon unavailable: {err}");
-        }
-        boot_dir = data_dir().unwrap_or_else(|_| std::env::temp_dir().join("ShareCordBR"));
-        if let Err(err) = embedded_runtime::ensure_extracted(&boot_dir) {
-            eprintln!("embedded runtime extract error: {err}");
-        }
-        boot_settings = load_settings(&boot_dir);
-        boot_status = read_daemon_status(&boot_dir);
-        let emb_exe = embedded_runtime_dir(&boot_dir).join("sing-box.exe");
-        boot_singbox_ready = cfg!(feature = "embed-runtime")
-            && embedded_runtime::is_stamp_valid(&boot_dir, &emb_exe);
+        #[cfg(target_os = "windows")]
+        rune::set_app_icon_resource(1);
     }
 
     let mut spec = AppSpec::<AppState> {
@@ -322,12 +350,15 @@ fn main() {
         ..AppSpec::new("ShareCordBR", (500.0, 610.0), default_app_state, view)
     };
     spec.min_size = Some((460.0, 520.0));
+    spec.families = ("Segoe UI", "Cascadia Mono, Consolas");
 
     let tray_slot: Arc<Mutex<Option<Tray>>> = Arc::new(Mutex::new(None));
     let tray_installed = Arc::new(AtomicBool::new(false));
     let watch_downloads_since = Arc::new(AtomicU64::new(0));
     let poller_wake = Arc::new(PollerWake::default());
-    let startup_cleanup_lock = Arc::new(Mutex::new(()));
+    let connect_started = Arc::new(AtomicBool::new(false));
+    let startup_scrub_lock = Arc::new(Mutex::new(()));
+    let startup_snapshot: Arc<Mutex<Option<StartupSnapshot>>> = Arc::new(Mutex::new(None));
 
     let mut app = App::new(spec)
         .titlebar(Titlebar::new(TITLEBAR_HEIGHT))
@@ -342,88 +373,181 @@ fn main() {
     let init_tray = Arc::clone(&tray_slot);
     let init_watch = Arc::clone(&watch_downloads_since);
     let init_wake = Arc::clone(&poller_wake);
-    let init_cleanup_lock = Arc::clone(&startup_cleanup_lock);
-    let init_dir = boot_dir.clone();
-    let init_settings = boot_settings.clone();
-    let init_status = boot_status.clone();
+    let init_connect_started = Arc::clone(&connect_started);
+    let init_scrub_lock = Arc::clone(&startup_scrub_lock);
+    let init_snapshot = Arc::clone(&startup_snapshot);
 
     let ready_handle = app_handle.clone();
     let ready_tray = Arc::clone(&tray_slot);
     let poller_watch = Arc::clone(&watch_downloads_since);
     let poller_wake_ready = Arc::clone(&poller_wake);
-    let ready_cleanup_lock = Arc::clone(&startup_cleanup_lock);
-    let ready_dir = boot_dir;
-    let ready_custom_phoenix = boot_settings.custom_phoenix_exe;
-    let ready_status = boot_status;
+    let ready_connect_started = Arc::clone(&connect_started);
+    let ready_scrub_lock = Arc::clone(&startup_scrub_lock);
+    let ready_snapshot = Arc::clone(&startup_snapshot);
 
     app = app
-        .init(move || {
-            let mut st = if headless {
-                AppState::new(true)
-            } else {
-                AppState::new_startup(init_dir, init_settings, init_status, boot_singbox_ready)
-            };
-            st.app_handle = Some(init_handle);
-            st.tray = init_tray;
-            st.watch_downloads_since = init_watch;
-            st.poller_wake = init_wake;
-            st.startup_cleanup_lock = init_cleanup_lock;
-            st
-        })
+        .init_send(
+            move || -> Option<PrewarmData> {
+                if headless {
+                    return None;
+                }
+                let boot_dir =
+                    data_dir().unwrap_or_else(|_| std::env::temp_dir().join("ShareCordBR"));
+                let settings = load_settings(&boot_dir);
+                let status = read_daemon_status(&boot_dir);
+                let extracted_stamp = if cfg!(feature = "embed-runtime") {
+                    embedded_runtime::quick_stamp_check(&boot_dir)
+                } else {
+                    None
+                };
+                let wg_summary = settings.active_profile_path.as_ref().and_then(|path| {
+                    load_profile_file(path).ok().map(|cfg| {
+                        let name = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("perfil.conf")
+                            .to_owned();
+                        cfg.summary(name)
+                    })
+                });
+                Some(PrewarmData {
+                    boot_dir,
+                    settings,
+                    status,
+                    extracted_stamp,
+                    wg_summary,
+                })
+            },
+            move |prewarm| {
+                let mut st = match prewarm {
+                    None => AppState::new(true),
+                    Some(data) => {
+                        let snap = StartupSnapshot {
+                            dir: data.boot_dir.clone(),
+                            initial_status: data.status.clone(),
+                            custom_phoenix_exe: data.settings.custom_phoenix_exe.clone(),
+                            has_active_profile: data.wg_summary.is_some(),
+                            needs_singbox_verify: data.extracted_stamp.is_none(),
+                        };
+                        *init_snapshot.lock().unwrap_or_else(|e| e.into_inner()) = Some(snap);
+                        AppState::new_startup(
+                            data.boot_dir,
+                            data.settings,
+                            data.status,
+                            data.extracted_stamp,
+                            data.wg_summary,
+                        )
+                    }
+                };
+                st.app_handle = Some(init_handle);
+                st.tray = init_tray;
+                st.watch_downloads_since = init_watch;
+                st.poller_wake = init_wake;
+                st.connect_started = init_connect_started;
+                st.startup_scrub_lock = init_scrub_lock;
+                st
+            },
+        )
         .on_ready(move |_: &WindowHandle| {
             if headless || tray_installed.swap(true, Ordering::AcqRel) {
                 return;
             }
-            let h_cb = ready_handle.clone();
-            let dir = ready_dir.clone();
-            let initial_status = ready_status.clone();
-            let initial_active = initial_status.as_ref().is_some_and(|d| d.active);
-            let spec = TraySpec::new(APP_ID, "ShareCordBR", build_tray_icon(initial_active))
-                .tooltip("ShareCordBR")
-                .menu(build_tray_menu(initial_active));
-            match Tray::new(spec, move |ev: TrayEvent| match ev {
-                TrayEvent::Activate { token } => {
-                    if let Some(tok) = token {
-                        h_cb.activate(tok);
-                    } else {
-                        h_cb.open();
-                    }
-                }
-                TrayEvent::Menu(id) => match id.as_str() {
-                    "open" => h_cb.open(),
-                    "toggle" => h_cb.update(|s: &mut AppState, _| toggle_tunnel_async(s)),
-                    "quit" => h_cb.quit(),
-                    _ => {}
-                },
-                _ => {}
-            }) {
-                Ok(tray) => {
-                    *ready_tray.lock().unwrap_or_else(|e| e.into_inner()) = Some(tray);
-                }
-                Err(err) => eprintln!("tray unavailable: {err}"),
-            }
 
-            // Probe endpoint latency in background so connected pill shows live ping immediately
-            let custom_phoenix_exe = ready_custom_phoenix.clone();
-            let needs_singbox_verify = !boot_singbox_ready;
-            ready_handle.update(move |s: &mut AppState, _| {
+            let snap = ready_snapshot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .unwrap_or_else(|| StartupSnapshot {
+                    dir: data_dir().unwrap_or_else(|_| std::env::temp_dir().join("ShareCordBR")),
+                    initial_status: None,
+                    custom_phoenix_exe: None,
+                    has_active_profile: false,
+                    needs_singbox_verify: true,
+                });
+            let dir = snap.dir;
+            let initial_status = snap.initial_status;
+            let custom_phoenix_exe = snap.custom_phoenix_exe;
+            let has_active_profile = snap.has_active_profile;
+            let needs_singbox_verify = snap.needs_singbox_verify;
+            let initial_active = initial_status.as_ref().is_some_and(|d| d.active);
+            ready_handle.update_if(move |s: &mut AppState, _| {
                 s.last_tray_active = Some(initial_active);
-                ui::refresh_peer_rtt_async(s);
+                if initial_active {
+                    ui::refresh_peer_rtt_async(s);
+                }
+                false
             });
 
-            // Single background startup task for filesystem discovery, DPAPI summary, and stale cleanup
+            // Install tray icon off the UI thread so startup never waits on Shell_NotifyIcon.
+            let h_tray = ready_handle.clone();
+            let tray_slot_bg = Arc::clone(&ready_tray);
+            let _ = thread::Builder::new()
+                .name("tray-init".into())
+                .spawn(move || {
+                    let h_cb = h_tray.clone();
+                    let spec =
+                        TraySpec::new(APP_ID, "ShareCordBR", build_tray_icon(initial_active))
+                            .tooltip("ShareCordBR")
+                            .menu(build_tray_menu(initial_active));
+                    match Tray::new(spec, move |ev: TrayEvent| match ev {
+                        TrayEvent::Activate { token } => {
+                            if let Some(tok) = token {
+                                h_cb.activate(tok);
+                            } else {
+                                h_cb.open();
+                            }
+                        }
+                        TrayEvent::Menu(id) => match id.as_str() {
+                            "open" => h_cb.open(),
+                            "toggle" => h_cb.update(|s: &mut AppState, _| toggle_tunnel_async(s)),
+                            "quit" => h_cb.quit(),
+                            _ => {}
+                        },
+                        _ => {}
+                    }) {
+                        Ok(tray) => {
+                            *tray_slot_bg.lock().unwrap_or_else(|e| e.into_inner()) = Some(tray);
+                        }
+                        Err(err) => eprintln!("tray unavailable: {err}"),
+                    }
+                });
+
+            // Background startup scan: extraction (cold only), Discord discovery, DNS prewarm, stale cleanup
             let h_boot = ready_handle.clone();
             let boot_task_dir = dir.clone();
-            let cleanup_lock = Arc::clone(&ready_cleanup_lock);
+            let connect_started_flag = Arc::clone(&ready_connect_started);
+            let scrub_lock = Arc::clone(&ready_scrub_lock);
             let _ = thread::Builder::new()
                 .name("startup-scan".into())
                 .spawn(move || {
-                    if !initial_active {
-                        let _guard = cleanup_lock.lock().unwrap_or_else(|e| e.into_inner());
-                        if !read_daemon_status(&boot_task_dir).is_some_and(|d| d.active) {
-                            cleanup_stale_runtime(&boot_task_dir);
-                        }
-                    }
+                    let extracted_res = if needs_singbox_verify && cfg!(feature = "embed-runtime") {
+                        embedded_runtime::ensure_extracted(&boot_task_dir)
+                    } else {
+                        Ok(None)
+                    };
+                    let singbox_check = if needs_singbox_verify {
+                        Some(match extracted_res {
+                            Ok(Some(stamp)) => Ok(Some((stamp.exe_path, stamp.size, stamp.mtime))),
+                            Ok(None) => resolve_singbox_assets_in(
+                                &boot_task_dir,
+                                cfg!(feature = "embed-runtime"),
+                            )
+                            .and_then(|assets| {
+                                golive_core::singbox::verify_singbox_binary(
+                                    &assets.exe_path,
+                                    &assets.manifest_path,
+                                )?;
+                                let stamp = file_meta_stamp(&assets.exe_path)
+                                    .map(|(len, mtime)| (assets.exe_path, len, mtime));
+                                Ok::<_, String>(stamp)
+                            }),
+                            Err(e) => Err(e),
+                        })
+                    } else {
+                        None
+                    };
+
+                    // Pre-warm Discord DNS cache alongside filesystem discovery.
                     let installs = std::env::var_os("LOCALAPPDATA")
                         .map(PathBuf::from)
                         .map(|local| {
@@ -433,28 +557,34 @@ fn main() {
                             )
                         })
                         .unwrap_or_default();
-                    let download_confs = discover_download_confs();
-                    let saved_account =
-                        load_saved_proton_session_summary(&boot_task_dir).map(|s| s.account_label);
-                    let singbox_check = if needs_singbox_verify {
-                        Some(resolve_singbox_assets().and_then(|assets| {
-                            golive_core::singbox::verify_singbox_binary(
-                                &assets.exe_path,
-                                &assets.manifest_path,
-                            )?;
-                            let stamp = file_meta_stamp(&assets.exe_path)
-                                .map(|(len, mtime)| (assets.exe_path, len, mtime));
-                            Ok::<_, String>(stamp)
-                        }))
+                    let download_confs = if has_active_profile {
+                        Vec::new()
+                    } else if let Some(dl) =
+                        std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join("Downloads"))
+                    {
+                        discover_confs_in_limited(&dl, 2)
                     } else {
-                        None
+                        Vec::new()
                     };
+                    let has_saved_proton_session = proton_session_path(&boot_task_dir).is_file();
+                    let _ = resolve_discord_hosts_cached(None);
 
-                    h_boot.update(move |s: &mut AppState, _| {
-                        s.installs = installs;
-                        s.download_confs = download_confs;
-                        s.saved_proton_account = saved_account;
+                    h_boot.update_if(move |s: &mut AppState, _| {
+                        let mut changed = false;
+                        if s.installs != installs {
+                            s.installs = installs;
+                            changed = true;
+                        }
+                        if s.download_confs != download_confs {
+                            s.download_confs = download_confs;
+                            changed = true;
+                        }
+                        if s.has_saved_proton_session != has_saved_proton_session {
+                            s.has_saved_proton_session = has_saved_proton_session;
+                            changed = true;
+                        }
                         if let Some(check) = singbox_check {
+                            changed = true;
                             match check {
                                 Ok(stamp) => {
                                     s.singbox_ready = true;
@@ -470,9 +600,23 @@ fn main() {
                                     s.status_message = e;
                                 }
                             }
+                            s.bump_settings_card_rev();
                         }
-                        s.recompute_cached_labels();
+                        if changed {
+                            s.recompute_cached_labels();
+                        }
+                        changed
                     });
+
+                    // Cleanup runs last so it never stalls UI readiness or races an active connect.
+                    if !initial_active && !connect_started_flag.load(Ordering::Acquire) {
+                        let _guard = scrub_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if !connect_started_flag.load(Ordering::Acquire)
+                            && !read_daemon_status(&boot_task_dir).is_some_and(|d| d.active)
+                        {
+                            cleanup_stale_runtime_unchecked(&boot_task_dir);
+                        }
+                    }
                 });
 
             // Silent cached GitHub release check (12h TTL + ETag / 304)
@@ -503,7 +647,6 @@ fn main() {
                         std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join("Downloads"));
                     let mut last_seen = initial_status;
                     let mut last_meta = file_meta_stamp(&status_path);
-                    let mut last_dl_mtime: Option<SystemTime> = None;
                     let mut last_seq = 0u64;
 
                     while !STOP_POLLER.load(Ordering::Acquire) {
@@ -520,12 +663,25 @@ fn main() {
                         }
 
                         let meta = file_meta_stamp(&status_path);
-                        if meta != last_meta || was_active {
+                        let should_read_status = if meta != last_meta {
                             last_meta = meta;
+                            true
+                        } else if was_active {
+                            let pid = last_seen.as_ref().map_or(0, |d| d.pid);
+                            let run_id = last_seen.as_ref().map_or("", |d| d.run_id.as_str());
+                            !is_daemon_process_alive(pid, run_id)
+                        } else {
+                            false
+                        };
+
+                        if should_read_status {
                             let next = read_daemon_status(&dir);
-                            if next != last_seen {
+                            if !daemon_status_visual_eq(&next, &last_seen) || next != last_seen {
+                                let visual_changed = !daemon_status_visual_eq(&next, &last_seen);
                                 last_seen = next.clone();
                                 h_poll.update_if(move |s: &mut AppState, _| {
+                                    let prev_visual_eq =
+                                        daemon_status_visual_eq(&s.daemon_status, &next);
                                     if s.daemon_status != next {
                                         if let Some(ref d) = next
                                             && !d.active
@@ -536,12 +692,13 @@ fn main() {
                                             s.show_notice = true;
                                         }
                                         s.daemon_status = next;
-                                        s.recompute_hero_location();
-                                        s.sync_tray();
-                                        true
-                                    } else {
-                                        false
+                                        if visual_changed || !prev_visual_eq {
+                                            s.recompute_hero_location();
+                                            s.sync_tray();
+                                            return true;
+                                        }
                                     }
+                                    false
                                 });
                             }
                         }
@@ -550,25 +707,16 @@ fn main() {
                         if watch_since > 0 {
                             if now_unix_ms().saturating_sub(watch_since) > DOWNLOADS_WATCH_TTL_MS {
                                 watch_dl.store(0, Ordering::Release);
-                                last_dl_mtime = None;
-                                h_poll.update_if(|_, _| true);
-                            } else {
-                                let cur_dl_mtime = downloads_dir.as_deref().and_then(dir_mtime);
-                                if cur_dl_mtime.is_none() || cur_dl_mtime != last_dl_mtime {
-                                    last_dl_mtime = cur_dl_mtime;
-                                    if let Some(found_conf) =
-                                        find_newest_valid_download_conf(watch_since)
-                                    {
-                                        watch_dl.store(0, Ordering::Release);
-                                        last_dl_mtime = None;
-                                        h_poll.update(move |s: &mut AppState, _| {
-                                            finish_downloaded_proton_import(s, found_conf);
-                                        });
-                                    }
-                                }
+                                h_poll.update_if(|s: &mut AppState, _| s.is_proton_fallback_open());
+                            } else if let Some(dl_dir) = downloads_dir.as_deref()
+                                && let Some(found_conf) =
+                                    find_newest_valid_conf_in(dl_dir, watch_since)
+                            {
+                                watch_dl.store(0, Ordering::Release);
+                                h_poll.update(move |s: &mut AppState, _| {
+                                    finish_downloaded_proton_import(s, found_conf);
+                                });
                             }
-                        } else {
-                            last_dl_mtime = None;
                         }
                     }
                 });
@@ -577,5 +725,6 @@ fn main() {
     app.run();
     STOP_POLLER.store(true, Ordering::Release);
     poller_wake.notify();
-    drop(tray_slot.lock().unwrap_or_else(|e| e.into_inner()).take());
+    let tray = tray_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+    drop(tray);
 }
