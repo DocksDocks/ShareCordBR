@@ -98,18 +98,12 @@ jobs:
           tool: nextest
 
       - name: Run clippy with strict warnings
-        env:
-          CARGO_NET_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' }}
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Run clippy with embedded runtime feature
-        env:
-          CARGO_NET_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' }}
         run: cargo clippy --locked -p sharecord-br --features embed-runtime --bins -- -D warnings
 
       - name: Run workspace test suite
-        env:
-          CARGO_NET_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' }}
         run: cargo nextest run --locked --workspace
 
   build:
@@ -210,8 +204,6 @@ jobs:
       - name: Build standalone executable
         id: build
         shell: pwsh
-        env:
-          CARGO_NET_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' }}
         run: |
           $ErrorActionPreference = "Stop"
           & .\scripts\build-release.ps1 -SkipTests

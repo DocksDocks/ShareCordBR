@@ -111,13 +111,9 @@ jobs:
           tool: nextest
 
       - name: Run clippy with strict warnings
-        env:
-          CARGO_NET_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' }}
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Run clippy with embedded runtime feature
-        env:
-          CARGO_NET_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' }}
         run: cargo clippy --locked -p sharecord-br --features embed-runtime --bins -- -D warnings
 
       - name: Save sing-box runtime cache
@@ -128,8 +124,6 @@ jobs:
           key: singbox-zstd-v3-${{ hashFiles('vendor/singbox-manifest.json') }}
 
       - name: Run workspace test suite
-        env:
-          CARGO_NET_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' }}
         run: cargo nextest run --locked --workspace
 
       - name: Prune non-workspace rune docs before cache save
@@ -201,8 +195,6 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build standalone CI release binary
-        env:
-          CARGO_NET_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' }}
         run: cargo build --locked --profile ci-release -p sharecord-br --features embed-runtime
 
       - name: Smoke-test standalone executable
