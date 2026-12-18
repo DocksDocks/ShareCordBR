@@ -8,9 +8,18 @@ version = "1.0.0"
 edition = "2024"
 license = "MIT"
 
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.dev.package."*"]
 opt-level = "s"
 codegen-units = 32
+
+[profile.dev.build-override]
+opt-level = 3
+
+[profile.test]
+debug = "line-tables-only"
 
 [profile.test.package."*"]
 opt-level = "s"
@@ -19,5 +28,8 @@ codegen-units = 32
 [profile.release]
 opt-level = "s"
 lto = "thin"
-codegen-units = 1
+codegen-units = 16
 strip = "symbols"
+
+[profile.release.build-override]
+opt-level = 3

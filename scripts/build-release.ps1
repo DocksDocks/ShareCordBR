@@ -86,13 +86,13 @@ try {
     if (-not $SkipTests) {
         $NextestCmd = Get-Command 'cargo-nextest' -ErrorAction SilentlyContinue
         if ($null -ne $NextestCmd) {
-            Invoke-CheckedCommand -Exe 'cargo' -Args @('nextest', 'run', '--workspace') -Description 'Running workspace tests (cargo-nextest)'
+            Invoke-CheckedCommand -Exe 'cargo' -Args @('nextest', 'run', '--locked', '--workspace') -Description 'Running workspace tests (cargo-nextest)'
         } else {
-            Invoke-CheckedCommand -Exe 'cargo' -Args @('test', '--workspace') -Description 'Running workspace tests (cargo test)'
+            Invoke-CheckedCommand -Exe 'cargo' -Args @('test', '--locked', '--workspace') -Description 'Running workspace tests (cargo test)'
         }
     }
 
-    Invoke-CheckedCommand -Exe 'cargo' -Args @('build', '--release', '-p', 'sharecord-br', '--features', 'embed-runtime') -Description 'Building standalone ShareCordBR.exe'
+    Invoke-CheckedCommand -Exe 'cargo' -Args @('build', '--locked', '--release', '-p', 'sharecord-br', '--features', 'embed-runtime') -Description 'Building standalone ShareCordBR.exe'
 } finally {
     Pop-Location
 }

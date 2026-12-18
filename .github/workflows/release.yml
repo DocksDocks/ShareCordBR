@@ -13,10 +13,71 @@ concurrency:
   cancel-in-progress: false
   queue: max
 
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
 jobs:
-  build:
+  test:
+    name: Lint & Test
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Check out tagged source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install Rust toolchain (1.99.1)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: 1.99.1
+          components: clippy, rustfmt
+
+      - name: Check Rust formatting (fail-fast)
+        run: cargo fmt --all -- --check
+
+      - name: Restore sing-box runtime cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: vendor/sing-box
+          key: singbox-deflate-v1-${{ hashFiles('vendor/singbox-manifest.json') }}
+
+      - name: Verify or download sing-box runtime
+        shell: pwsh
+        run: |
+          & .\scripts\prepare-singbox.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Restore Rust dev cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: win-dev-v2
+          cache-all-crates: true
+          save-if: false
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: nextest
+
+      - name: Run clippy with strict warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Run clippy with embedded runtime feature
+        run: cargo clippy --locked -p sharecord-br --features embed-runtime --all-targets -- -D warnings
+
+      - name: Run workspace test suite
+        run: cargo nextest run --locked --workspace
+
+  build:
+    name: Build ShareCordBR.exe
+    runs-on: windows-latest
+    timeout-minutes: 30
     permissions:
       contents: read
     outputs:
@@ -38,15 +99,19 @@ jobs:
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: 1.99.1
-          components: clippy, rustfmt
 
-      - name: Restore Rust build cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+      - name: Restore sing-box runtime cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          tool: nextest
+          path: vendor/sing-box
+          key: singbox-deflate-v1-${{ hashFiles('vendor/singbox-manifest.json') }}
+
+      - name: Restore Rust release cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: win-release-v2
+          cache-all-crates: true
+          save-if: false
 
       - name: Validate tag and build standalone executable
         id: build
@@ -72,7 +137,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             throw "Release commit must be reachable from origin/main."
           }
-          & .\scripts\build-release.ps1
+          & .\scripts\build-release.ps1 -SkipTests
           if ($LASTEXITCODE -ne 0) {
             throw "Release build failed with exit code $LASTEXITCODE."
           }
@@ -103,9 +168,10 @@ jobs:
           overwrite: true
 
   publish:
-    needs: build
-    runs-on: windows-latest
-    timeout-minutes: 15
+    name: Publish Release
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
@@ -120,13 +186,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
-          RELEASE_TAG: ${{ needs.build.outputs.release-tag }}
-          RELEASE_TITLE: ${{ needs.build.outputs.release-title }}
-          SOURCE_COMMIT: ${{ needs.build.outputs.source-commit }}
-          TAG_OBJECT: ${{ needs.build.outputs.tag-object }}
-          ASSET_NAME: ${{ needs.build.outputs.asset-name }}
-          ASSET_HASH: ${{ needs.build.outputs.asset-hash }}
-          ASSET_SIZE: ${{ needs.build.outputs.asset-size }}
+          RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
+          RELEASE_TITLE: ${{ needs.build.outputs.release_title }}
+          SOURCE_COMMIT: ${{ needs.build.outputs.source_commit }}
+          TAG_OBJECT: ${{ needs.build.outputs.tag_object }}
+          ASSET_NAME: ${{ needs.build.outputs.asset_name }}
+          ASSET_HASH: ${{ needs.build.outputs.asset_hash }}
+          ASSET_SIZE: ${{ needs.build.outputs.asset_size }}
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $false
