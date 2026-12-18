@@ -30,14 +30,15 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  CARGO_PROFILE_DEV_DEBUG: "0"
-  CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
   lint-test:
     name: Lint & Test (Windows x64)
     runs-on: windows-latest
     timeout-minutes: 20
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -54,10 +55,11 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Restore sing-box runtime cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: singbox-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: vendor/sing-box
-          key: singbox-deflate-v1-${{ hashFiles('vendor/singbox-manifest.json') }}
+          key: singbox-deflate-v2-${{ hashFiles('vendor/singbox-manifest.json') }}
 
       - name: Verify or download sing-box runtime
         shell: pwsh
@@ -68,7 +70,9 @@ jobs:
       - name: Restore Rust dev cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: win-dev-v2
+          shared-key: win-dev-v3
+          key: rust-1.99.1-${{ hashFiles('Cargo.toml', 'rust-toolchain.toml', '.cargo/config.toml') }}
+          add-rust-environment-hash-key: false
           cache-all-crates: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
@@ -82,6 +86,13 @@ jobs:
 
       - name: Run clippy with embedded runtime feature
         run: cargo clippy --locked -p sharecord-br --features embed-runtime --all-targets -- -D warnings
+
+      - name: Save sing-box runtime cache
+        if: github.ref == 'refs/heads/main' && steps.singbox-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: vendor/sing-box
+          key: singbox-deflate-v2-${{ hashFiles('vendor/singbox-manifest.json') }}
 
       - name: Run workspace test suite
         run: cargo nextest run --locked --workspace
@@ -102,10 +113,10 @@ jobs:
           toolchain: 1.99.1
 
       - name: Restore sing-box runtime cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: vendor/sing-box
-          key: singbox-deflate-v1-${{ hashFiles('vendor/singbox-manifest.json') }}
+          key: singbox-deflate-v2-${{ hashFiles('vendor/singbox-manifest.json') }}
 
       - name: Verify or download sing-box runtime
         shell: pwsh
@@ -116,7 +127,9 @@ jobs:
       - name: Restore Rust release cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: win-release-v2
+          shared-key: win-release-v3
+          key: rust-1.99.1-${{ hashFiles('Cargo.toml', 'rust-toolchain.toml', '.cargo/config.toml') }}
+          add-rust-environment-hash-key: false
           cache-all-crates: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
 

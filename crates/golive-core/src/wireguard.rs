@@ -1,7 +1,11 @@
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::fs;
+use std::io::Read as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
+use zeroize::Zeroize as _;
+
+pub const MAX_CONF_BYTES: u64 = 64 * 1024;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct WireGuardInterface {
@@ -9,6 +13,12 @@ pub struct WireGuardInterface {
     pub private_key: String,
     pub dns: Vec<String>,
     pub mtu: Option<u16>,
+}
+
+impl Drop for WireGuardInterface {
+    fn drop(&mut self) {
+        self.private_key.zeroize();
+    }
 }
 
 impl fmt::Debug for WireGuardInterface {
@@ -30,6 +40,14 @@ pub struct WireGuardPeer {
     pub endpoint_port: u16,
     pub allowed_ips: Vec<String>,
     pub persistent_keepalive: Option<u16>,
+}
+
+impl Drop for WireGuardPeer {
+    fn drop(&mut self) {
+        if let Some(psk) = &mut self.preshared_key {
+            psk.zeroize();
+        }
+    }
 }
 
 impl fmt::Debug for WireGuardPeer {
@@ -76,155 +94,153 @@ pub struct WireGuardSummary {
     pub country_code: Option<String>,
 }
 
-pub fn country_name_pt(code: &str) -> Option<&'static str> {
-    match code.trim().to_ascii_uppercase().as_str() {
-        "US" => Some("EUA"),
-        "CA" => Some("Canadá"),
-        "NL" => Some("Holanda"),
-        "JP" => Some("Japão"),
-        "RO" => Some("Romênia"),
-        "PL" => Some("Polônia"),
-        "AR" => Some("Argentina"),
-        "CL" => Some("Chile"),
-        "UY" => Some("Uruguai"),
-        "PY" => Some("Paraguai"),
-        "CO" => Some("Colômbia"),
-        "PE" => Some("Peru"),
-        "MX" => Some("México"),
-        "PT" => Some("Portugal"),
-        "ES" => Some("Espanha"),
-        "FR" => Some("França"),
-        "DE" => Some("Alemanha"),
-        "GB" | "UK" => Some("Reino Unido"),
-        "CH" => Some("Suíça"),
-        "NO" => Some("Noruega"),
-        "SE" => Some("Suécia"),
-        "CZ" => Some("Tchéquia"),
-        "SG" => Some("Singapura"),
-        "AU" => Some("Austrália"),
-        "BR" => Some("Brasil"),
+fn country_entry(code: &str) -> Option<(&'static str, &'static str)> {
+    let bytes = code.trim().as_bytes();
+    if bytes.len() != 2 {
+        return None;
+    }
+    match [bytes[0].to_ascii_uppercase(), bytes[1].to_ascii_uppercase()] {
+        [b'U', b'S'] => Some(("US", "EUA")),
+        [b'C', b'A'] => Some(("CA", "Canadá")),
+        [b'N', b'L'] => Some(("NL", "Holanda")),
+        [b'J', b'P'] => Some(("JP", "Japão")),
+        [b'R', b'O'] => Some(("RO", "Romênia")),
+        [b'P', b'L'] => Some(("PL", "Polônia")),
+        [b'A', b'R'] => Some(("AR", "Argentina")),
+        [b'C', b'L'] => Some(("CL", "Chile")),
+        [b'U', b'Y'] => Some(("UY", "Uruguai")),
+        [b'P', b'Y'] => Some(("PY", "Paraguai")),
+        [b'C', b'O'] => Some(("CO", "Colômbia")),
+        [b'P', b'E'] => Some(("PE", "Peru")),
+        [b'M', b'X'] => Some(("MX", "México")),
+        [b'P', b'T'] => Some(("PT", "Portugal")),
+        [b'E', b'S'] => Some(("ES", "Espanha")),
+        [b'F', b'R'] => Some(("FR", "França")),
+        [b'D', b'E'] => Some(("DE", "Alemanha")),
+        [b'G', b'B'] => Some(("GB", "Reino Unido")),
+        [b'U', b'K'] => Some(("UK", "Reino Unido")),
+        [b'C', b'H'] => Some(("CH", "Suíça")),
+        [b'N', b'O'] => Some(("NO", "Noruega")),
+        [b'S', b'E'] => Some(("SE", "Suécia")),
+        [b'C', b'Z'] => Some(("CZ", "Tchéquia")),
+        [b'S', b'G'] => Some(("SG", "Singapura")),
+        [b'A', b'U'] => Some(("AU", "Austrália")),
+        [b'B', b'R'] => Some(("BR", "Brasil")),
         _ => None,
+    }
+}
+
+pub fn country_name_pt(code: &str) -> Option<&'static str> {
+    country_entry(code).map(|(_, name)| name)
+}
+
+fn strip_ascii_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let pb = prefix.as_bytes();
+    let sb = s.as_bytes();
+    if sb.len() >= pb.len() && sb[..pb.len()].eq_ignore_ascii_case(pb) {
+        Some(&s[pb.len()..])
+    } else {
+        None
     }
 }
 
 pub fn infer_country_code_from_name(name: &str) -> Option<&'static str> {
     let mut trimmed = name.trim();
-    if let Some(stem) = trimmed.strip_suffix(".conf") {
-        trimmed = stem;
-    } else if trimmed.len() > 5 && trimmed[trimmed.len() - 5..].eq_ignore_ascii_case(".conf") {
-        trimmed = &trimmed[..trimmed.len() - 5];
+    let tb = trimmed.as_bytes();
+    if tb.len() > 5 && tb[tb.len() - 5..].eq_ignore_ascii_case(b".conf") {
+        trimmed = &trimmed[..tb.len() - 5];
     }
-    let lower = trimmed.to_ascii_lowercase();
-    let stripped = lower
-        .strip_prefix("proton-")
-        .or_else(|| lower.strip_prefix("wg-"))
-        .or_else(|| lower.strip_prefix("mullvad-"))
-        .unwrap_or(lower.as_str());
+    let stripped = strip_ascii_prefix(trimmed, "proton-")
+        .or_else(|| strip_ascii_prefix(trimmed, "wg-"))
+        .or_else(|| strip_ascii_prefix(trimmed, "mullvad-"))
+        .unwrap_or(trimmed);
     let token = stripped.split(['-', '_']).next()?;
-    if token.len() == 2 && token.bytes().all(|b| b.is_ascii_alphabetic()) {
-        let upper = token.to_ascii_uppercase();
-        if country_name_pt(&upper).is_some() {
-            return match upper.as_str() {
-                "US" => Some("US"),
-                "CA" => Some("CA"),
-                "NL" => Some("NL"),
-                "JP" => Some("JP"),
-                "RO" => Some("RO"),
-                "PL" => Some("PL"),
-                "AR" => Some("AR"),
-                "CL" => Some("CL"),
-                "UY" => Some("UY"),
-                "PY" => Some("PY"),
-                "CO" => Some("CO"),
-                "PE" => Some("PE"),
-                "MX" => Some("MX"),
-                "PT" => Some("PT"),
-                "ES" => Some("ES"),
-                "FR" => Some("FR"),
-                "DE" => Some("DE"),
-                "GB" => Some("GB"),
-                "UK" => Some("UK"),
-                "CH" => Some("CH"),
-                "NO" => Some("NO"),
-                "SE" => Some("SE"),
-                "CZ" => Some("CZ"),
-                "SG" => Some("SG"),
-                "AU" => Some("AU"),
-                "BR" => Some("BR"),
-                _ => None,
-            };
-        }
-    }
-    None
+    country_entry(token).map(|(code, _)| code)
 }
 
 impl WireGuardSummary {
-    pub fn location_label(&self) -> Option<String> {
-        let country = self.country_code.as_deref().and_then(country_name_pt);
+    fn write_location_label(&self, out: &mut String) -> bool {
+        let Some(country) = self.country_code.as_deref().and_then(country_name_pt) else {
+            return false;
+        };
         let city = self
             .city
             .as_deref()
             .map(str::trim)
             .filter(|c| !c.is_empty());
-        match (city, country) {
-            (Some(c), Some(p)) => Some(format!("{c}, {p}")),
-            (None, Some(p)) => Some(p.to_owned()),
-            _ => None,
+        if let Some(c) = city {
+            out.push_str(c);
+            out.push_str(", ");
         }
+        out.push_str(country);
+        true
+    }
+
+    pub fn location_label(&self) -> Option<String> {
+        let mut out = String::with_capacity(24);
+        self.write_location_label(&mut out).then_some(out)
     }
 
     pub fn display_server_label(&self) -> String {
-        let loc = self.location_label();
         let server = self
             .server_name
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        match (loc, server) {
-            (Some(l), Some(s)) => format!("{l} • {s}"),
-            (Some(l), None) => format!("{l} • {}", self.profile_name),
-            (None, Some(s)) => s.to_owned(),
-            (None, None) => self.profile_name.clone(),
+        let mut out = String::with_capacity(48);
+        if self.write_location_label(&mut out) {
+            out.push_str(" • ");
+            out.push_str(server.unwrap_or(&self.profile_name));
+        } else {
+            out.push_str(server.unwrap_or(&self.profile_name));
         }
+        out
     }
 
     pub fn hero_connection_label(&self, rtt_ms: Option<u32>) -> String {
-        let mut parts: Vec<String> = Vec::with_capacity(3);
-        let loc = self.location_label();
         let server = self
             .server_name
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        match (loc, server) {
-            (Some(l), Some(s)) => {
-                parts.push(l);
-                parts.push(s.to_owned());
-            }
-            (Some(l), None) => {
-                parts.push(l);
-                parts.push(self.profile_name.clone());
-            }
-            (None, Some(s)) => {
-                parts.push(s.to_owned());
-                parts.push(self.endpoint_host.clone());
-            }
-            (None, None) => {
-                parts.push(self.profile_name.clone());
-                parts.push(self.endpoint_host.clone());
-            }
+        let mut out = String::with_capacity(64);
+        if self.write_location_label(&mut out) {
+            out.push_str(" • ");
+            out.push_str(server.unwrap_or(&self.profile_name));
+        } else {
+            out.push_str(server.unwrap_or(&self.profile_name));
+            out.push_str(" • ");
+            out.push_str(&self.endpoint_host);
         }
         if let Some(ms) = rtt_ms {
-            parts.push(format!("{ms} ms"));
+            let _ = write!(out, " • {ms} ms");
         }
-        parts.join(" • ")
+        out
     }
 }
 
 impl WireGuardConfig {
     /// Clamps MTU to a safe range for UDP voice/video over PPPoE/fiber links.
     pub fn effective_mtu(&self) -> u16 {
-        self.interface.mtu.unwrap_or(1400).clamp(1280, 1420)
+        self.effective_mtu_for_peer(None)
+    }
+
+    /// Selects the optimal MTU based on outer endpoint family (IPv4 PPPoE safe: 1420; IPv6/unknown: 1412).
+    pub fn effective_mtu_for_peer(&self, resolved_peer_ip: Option<IpAddr>) -> u16 {
+        let outer_is_v4 = match resolved_peer_ip {
+            Some(IpAddr::V4(_)) => true,
+            Some(IpAddr::V6(_)) => false,
+            None => self.peer.endpoint_host.parse::<Ipv4Addr>().is_ok(),
+        };
+        let (default_mtu, max_mtu) = if outer_is_v4 {
+            (1420u16, 1420u16)
+        } else {
+            (1412u16, 1412u16)
+        };
+        self.interface
+            .mtu
+            .unwrap_or(default_mtu)
+            .clamp(1280, max_mtu)
     }
 
     /// True only when both the client interface and peer AllowedIPs carry IPv6.
@@ -276,49 +292,53 @@ pub fn parse_wireguard_conf(content: &str) -> Result<WireGuardConfig, String> {
     let mut seen_peer = false;
     let mut skip_extra_peer = false;
 
-    let mut addresses: Vec<String> = Vec::new();
+    let mut addresses: Vec<String> = Vec::with_capacity(2);
     let mut private_key: Option<String> = None;
-    let mut dns: Vec<String> = Vec::new();
+    let mut dns: Vec<String> = Vec::with_capacity(2);
     let mut mtu: Option<u16> = None;
 
     let mut public_key: Option<String> = None;
     let mut preshared_key: Option<String> = None;
     let mut endpoint: Option<(String, u16)> = None;
-    let mut allowed_ips: Vec<String> = Vec::new();
+    let mut allowed_ips: Vec<String> = Vec::with_capacity(2);
     let mut persistent_keepalive: Option<u16> = None;
     let mut metadata = WireGuardMetadata::default();
 
     for (line_idx, raw_line) in clean.lines().enumerate() {
         let line_no = line_idx + 1;
-        inspect_comment_metadata(raw_line, section == Section::Peer, &mut metadata);
-        let line = strip_comment(raw_line).trim();
+        let (content_part, hash_comment) = split_comment_once(raw_line);
+        if !skip_extra_peer
+            && let Some(comment) = hash_comment
+            && (metadata.server_name.is_none()
+                || metadata.city.is_none()
+                || metadata.country_code.is_none())
+        {
+            inspect_comment_metadata(comment, section == Section::Peer, &mut metadata);
+        }
+        let line = content_part.trim();
         if line.is_empty() {
             continue;
         }
         if line.starts_with('[') && line.ends_with(']') {
-            let name = line[1..line.len() - 1].trim().to_ascii_lowercase();
-            match name.as_str() {
-                "interface" => {
-                    if seen_interface {
-                        return Err(format!("Linha {line_no}: secao [Interface] duplicada."));
-                    }
-                    seen_interface = true;
-                    section = Section::Interface;
+            let name = line[1..line.len() - 1].trim();
+            if name.eq_ignore_ascii_case("interface") {
+                if seen_interface {
+                    return Err(format!("Linha {line_no}: secao [Interface] duplicada."));
+                }
+                seen_interface = true;
+                section = Section::Interface;
+                skip_extra_peer = false;
+            } else if name.eq_ignore_ascii_case("peer") {
+                if seen_peer {
+                    section = Section::Peer;
+                    skip_extra_peer = true;
+                } else {
+                    seen_peer = true;
+                    section = Section::Peer;
                     skip_extra_peer = false;
                 }
-                "peer" => {
-                    if seen_peer {
-                        section = Section::Peer;
-                        skip_extra_peer = true;
-                    } else {
-                        seen_peer = true;
-                        section = Section::Peer;
-                        skip_extra_peer = false;
-                    }
-                }
-                other => {
-                    return Err(format!("Linha {line_no}: secao desconhecida [{other}]."));
-                }
+            } else {
+                return Err(format!("Linha {line_no}: secao desconhecida [{name}]."));
             }
             continue;
         }
@@ -332,7 +352,7 @@ pub fn parse_wireguard_conf(content: &str) -> Result<WireGuardConfig, String> {
                 "Linha {line_no}: sintaxe invalida (esperado Chave = Valor)."
             ));
         };
-        let key = raw_key.trim().to_ascii_lowercase();
+        let key = raw_key.trim();
         let val = raw_val.trim();
 
         match section {
@@ -341,24 +361,21 @@ pub fn parse_wireguard_conf(content: &str) -> Result<WireGuardConfig, String> {
                     "Linha {line_no}: propriedade fora de [Interface] ou [Peer]."
                 ));
             }
-            Section::Interface => match key.as_str() {
-                "address" => {
+            Section::Interface => {
+                if key.eq_ignore_ascii_case("address") {
                     for part in split_csv(val) {
                         addresses.push(normalize_cidr(part)?);
                     }
-                }
-                "privatekey" => {
+                } else if key.eq_ignore_ascii_case("privatekey") {
                     validate_wg_key(val, "PrivateKey")?;
                     private_key = Some(val.to_owned());
-                }
-                "dns" => {
+                } else if key.eq_ignore_ascii_case("dns") {
                     for part in split_csv(val) {
                         if part.parse::<IpAddr>().is_ok() {
                             dns.push(part.to_owned());
                         }
                     }
-                }
-                "mtu" => {
+                } else if key.eq_ignore_ascii_case("mtu") {
                     let parsed = val
                         .parse::<u16>()
                         .map_err(|_| format!("Linha {line_no}: MTU invalido."))?;
@@ -367,35 +384,29 @@ pub fn parse_wireguard_conf(content: &str) -> Result<WireGuardConfig, String> {
                     }
                     mtu = Some(parsed);
                 }
-                _ => {}
-            },
-            Section::Peer => match key.as_str() {
-                "publickey" => {
+            }
+            Section::Peer => {
+                if key.eq_ignore_ascii_case("publickey") {
                     validate_wg_key(val, "PublicKey")?;
                     public_key = Some(val.to_owned());
-                }
-                "presharedkey" => {
+                } else if key.eq_ignore_ascii_case("presharedkey") {
                     if !val.is_empty() {
                         validate_wg_key(val, "PresharedKey")?;
                         preshared_key = Some(val.to_owned());
                     }
-                }
-                "endpoint" => {
+                } else if key.eq_ignore_ascii_case("endpoint") {
                     endpoint = Some(parse_endpoint(val)?);
-                }
-                "allowedips" => {
+                } else if key.eq_ignore_ascii_case("allowedips") {
                     for part in split_csv(val) {
                         allowed_ips.push(normalize_cidr(part)?);
                     }
-                }
-                "persistentkeepalive" => {
+                } else if key.eq_ignore_ascii_case("persistentkeepalive") {
                     let parsed = val
                         .parse::<u16>()
                         .map_err(|_| format!("Linha {line_no}: PersistentKeepalive invalido."))?;
                     persistent_keepalive = Some(parsed);
                 }
-                _ => {}
-            },
+            }
         }
     }
 
@@ -435,48 +446,44 @@ pub fn parse_wireguard_conf(content: &str) -> Result<WireGuardConfig, String> {
     })
 }
 
-fn inspect_comment_metadata(raw_line: &str, in_peer: bool, meta: &mut WireGuardMetadata) {
-    let Some(hash_idx) = raw_line.find('#') else {
-        return;
-    };
-    let comment = raw_line[hash_idx + 1..].trim();
+fn inspect_comment_metadata(raw_comment: &str, in_peer: bool, meta: &mut WireGuardMetadata) {
+    let comment = raw_comment.trim();
     if comment.is_empty() {
         return;
     }
 
     let kv = comment.split_once(':').or_else(|| comment.split_once('='));
     if let Some((raw_k, raw_v)) = kv {
-        let k = raw_k.trim().to_ascii_lowercase();
+        let k = raw_k.trim();
         let v = raw_v.trim();
         if !v.is_empty() {
-            match k.as_str() {
-                "server" | "name" => {
-                    if meta.server_name.is_none() {
-                        meta.server_name = Some(v.to_owned());
-                    }
-                    if meta.country_code.is_none()
-                        && let Some(cc) = infer_country_code_from_server_tag(v)
-                    {
-                        meta.country_code = Some(cc.to_owned());
-                    }
-                    return;
+            if k.eq_ignore_ascii_case("server") || k.eq_ignore_ascii_case("name") {
+                if meta.server_name.is_none() {
+                    meta.server_name = Some(v.to_owned());
                 }
-                "city" => {
-                    if meta.city.is_none() {
-                        meta.city = Some(v.to_owned());
-                    }
-                    return;
+                if meta.country_code.is_none()
+                    && let Some(cc) = infer_country_code_from_server_tag(v)
+                {
+                    meta.country_code = Some(cc.to_owned());
                 }
-                "country" => {
-                    if meta.country_code.is_none()
-                        && v.len() == 2
-                        && v.bytes().all(|b| b.is_ascii_alphabetic())
-                    {
+                return;
+            } else if k.eq_ignore_ascii_case("city") {
+                if meta.city.is_none() {
+                    meta.city = Some(v.to_owned());
+                }
+                return;
+            } else if k.eq_ignore_ascii_case("country") {
+                if meta.country_code.is_none()
+                    && v.len() == 2
+                    && v.bytes().all(|b| b.is_ascii_alphabetic())
+                {
+                    if let Some((code, _)) = country_entry(v) {
+                        meta.country_code = Some(code.to_owned());
+                    } else {
                         meta.country_code = Some(v.to_ascii_uppercase());
                     }
-                    return;
                 }
-                _ => {}
+                return;
             }
         }
     }
@@ -497,9 +504,9 @@ fn is_server_tag_comment(comment: &str) -> bool {
     let bytes = comment.as_bytes();
     bytes.len() >= 4
         && bytes.len() <= 32
-        && !comment.contains(' ')
-        && bytes[0].is_ascii_uppercase()
-        && bytes[1].is_ascii_uppercase()
+        && !bytes.iter().any(u8::is_ascii_whitespace)
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1].is_ascii_alphabetic()
         && bytes[2] == b'-'
 }
 
@@ -507,16 +514,20 @@ fn infer_country_code_from_server_tag(tag: &str) -> Option<&'static str> {
     if !is_server_tag_comment(tag) {
         return None;
     }
-    infer_country_code_from_name(&tag[..2])
+    country_entry(&tag[..2]).map(|(code, _)| code)
 }
 
-fn strip_comment(line: &str) -> &str {
-    match (line.find('#'), line.find(';')) {
-        (Some(a), Some(b)) => &line[..a.min(b)],
-        (Some(a), None) => &line[..a],
-        (None, Some(b)) => &line[..b],
-        (None, None) => line,
+fn split_comment_once(line: &str) -> (&str, Option<&str>) {
+    let bytes = line.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'#' {
+            return (&line[..i], Some(&line[i + 1..]));
+        }
+        if b == b';' {
+            return (&line[..i], None);
+        }
     }
+    (line, None)
 }
 
 fn split_csv(val: &str) -> impl Iterator<Item = &str> {
@@ -651,33 +662,66 @@ fn base64_decode_fixed_32(input: &str) -> Result<[u8; 32], ()> {
     Ok(out)
 }
 
-pub fn load_profile_file(path: &Path) -> Result<WireGuardConfig, String> {
-    let meta = fs::metadata(path)
-        .map_err(|_| "Nao foi possivel acessar o perfil selecionado.".to_owned())?;
-    if meta.len() > 64 * 1024 {
-        return Err("Arquivo .conf excede o tamanho maximo permitido (64 KB).".into());
+fn read_bounded_utf8(path: &Path, size_err: &str, read_err: &str) -> Result<String, String> {
+    let file = fs::File::open(path).map_err(|_| read_err.to_owned())?;
+    let meta = file.metadata().map_err(|_| read_err.to_owned())?;
+    if !meta.is_file() {
+        return Err(read_err.to_owned());
     }
-    let text = fs::read_to_string(path).map_err(|_| "Falha ao ler o arquivo .conf.".to_owned())?;
+    if meta.len() > MAX_CONF_BYTES {
+        return Err(size_err.to_owned());
+    }
+    let mut text = String::with_capacity((meta.len() as usize).min(MAX_CONF_BYTES as usize));
+    file.take(MAX_CONF_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|_| read_err.to_owned())?;
+    if text.len() as u64 > MAX_CONF_BYTES {
+        return Err(size_err.to_owned());
+    }
+    Ok(text)
+}
+
+pub fn load_profile_file(path: &Path) -> Result<WireGuardConfig, String> {
+    let text = read_bounded_utf8(
+        path,
+        "Arquivo .conf excede o tamanho maximo permitido (64 KB).",
+        "Nao foi possivel acessar o perfil selecionado.",
+    )?;
     parse_wireguard_conf(&text)
 }
 
 pub fn import_profile_file(src: &Path, data_dir: &Path) -> Result<PathBuf, String> {
-    let text = fs::read_to_string(src)
-        .map_err(|_| "Nao foi possivel ler o arquivo .conf escolhido.".to_owned())?;
-    let _ = parse_wireguard_conf(&text)?;
+    import_profile_file_parsed(src, data_dir).map(|(p, _)| p)
+}
+
+pub fn import_profile_file_parsed(
+    src: &Path,
+    data_dir: &Path,
+) -> Result<(PathBuf, WireGuardConfig), String> {
+    let text = read_bounded_utf8(
+        src,
+        "Arquivo .conf excede o tamanho maximo permitido (64 KB).",
+        "Nao foi possivel ler o arquivo .conf escolhido.",
+    )?;
+    let parsed = parse_wireguard_conf(&text)?;
 
     let profiles_dir = data_dir.join("profiles");
     fs::create_dir_all(&profiles_dir)
         .map_err(|e| format!("Falha ao preparar diretorio de perfis: {e}"))?;
     let dest = profiles_dir.join("active.conf");
-    let tmp = profiles_dir.join("active.conf.tmp");
+    let tmp = crate::settings::unique_temp_path(&dest);
     fs::write(&tmp, text.as_bytes())
         .map_err(|e| format!("Falha ao gravar perfil WireGuard: {e}"))?;
-    if dest.exists() {
-        let _ = fs::remove_file(&dest);
+    if let Err(e) = crate::settings::atomic_replace_file(&tmp, &dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Falha ao finalizar importacao do perfil: {e}"));
     }
-    fs::rename(&tmp, &dest).map_err(|e| format!("Falha ao finalizar importacao do perfil: {e}"))?;
-    Ok(dest)
+    Ok((dest, parsed))
+}
+
+fn has_conf_ext_os(name: &std::ffi::OsStr) -> bool {
+    let bytes = name.as_encoded_bytes();
+    bytes.len() > 5 && bytes[bytes.len() - 5..].eq_ignore_ascii_case(b".conf")
 }
 
 pub fn discover_download_confs() -> Vec<PathBuf> {
@@ -685,23 +729,31 @@ pub fn discover_download_confs() -> Vec<PathBuf> {
         return Vec::new();
     };
     let downloads = PathBuf::from(home).join("Downloads");
-    let Ok(entries) = fs::read_dir(downloads) else {
+    discover_confs_in(&downloads)
+}
+
+pub fn discover_confs_in(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
     let mut found = Vec::new();
-    for entry in entries.flatten().take(48) {
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !has_conf_ext_os(&name) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > MAX_CONF_BYTES {
+            continue;
+        }
         let path = entry.path();
-        if path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("conf"))
-            && let Ok(meta) = fs::metadata(&path)
-            && meta.is_file()
-            && meta.len() <= 32 * 1024
-            && let Ok(content) = fs::read_to_string(&path)
-            && parse_wireguard_conf(&content).is_ok()
-        {
+        if load_profile_file(&path).is_ok() {
             found.push(path);
+            if found.len() >= 48 {
+                break;
+            }
         }
     }
     found.sort();
@@ -718,31 +770,24 @@ pub fn find_newest_valid_conf_in(dir: &Path, since_unix_ms: u64) -> Option<PathB
     use std::time::UNIX_EPOCH;
 
     let entries = fs::read_dir(dir).ok()?;
-    let mut candidates: Vec<(u64, PathBuf)> = Vec::new();
+    let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    let since_time = UNIX_EPOCH.checked_add(std::time::Duration::from_millis(since_unix_ms))?;
     for entry in entries.flatten() {
-        let path = entry.path();
-        if !path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("conf"))
-        {
+        let name = entry.file_name();
+        if !has_conf_ext_os(&name) {
             continue;
         }
-        let Ok(meta) = fs::metadata(&path) else {
+        let Ok(meta) = entry.metadata() else {
             continue;
         };
-        if !meta.is_file() || meta.len() > 64 * 1024 {
+        if !meta.is_file() || meta.len() > MAX_CONF_BYTES {
             continue;
         }
         let Ok(modified) = meta.modified() else {
             continue;
         };
-        let Ok(dur) = modified.duration_since(UNIX_EPOCH) else {
-            continue;
-        };
-        let mtime_ms = dur.as_millis() as u64;
-        if mtime_ms >= since_unix_ms {
-            candidates.push((mtime_ms, path));
+        if modified >= since_time {
+            candidates.push((modified, entry.path()));
         }
     }
 
@@ -776,7 +821,15 @@ mod tests {
         );
         let parsed = parse_wireguard_conf(&conf).expect("proton conf should parse");
         assert!(!parsed.has_ipv6_tunnel());
-        assert_eq!(parsed.effective_mtu(), 1400);
+        assert_eq!(parsed.effective_mtu(), 1420);
+        assert_eq!(
+            parsed.effective_mtu_for_peer(Some("185.159.157.2".parse().unwrap())),
+            1420
+        );
+        assert_eq!(
+            parsed.effective_mtu_for_peer(Some("2001:db8::1".parse().unwrap())),
+            1412
+        );
         assert_eq!(parsed.peer.endpoint_host, "185.159.157.2");
         assert_eq!(parsed.peer.endpoint_port, 51820);
         assert_eq!(parsed.interface.addresses, vec!["10.2.0.2/32"]);
@@ -870,7 +923,7 @@ mod tests {
         );
         let parsed = parse_wireguard_conf(&conf).expect("dual-stack conf should parse");
         assert!(parsed.has_ipv6_tunnel());
-        assert_eq!(parsed.effective_mtu(), 1420);
+        assert_eq!(parsed.effective_mtu(), 1412);
         assert_eq!(parsed.peer.endpoint_host, "2001:db8::1");
         assert_eq!(parsed.peer.endpoint_port, 51820);
         assert_eq!(parsed.peer.persistent_keepalive, Some(25));
@@ -933,6 +986,35 @@ mod tests {
 
         let future = find_newest_valid_conf_in(&base, u64::MAX - 1);
         assert_eq!(future, None);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn utf8_filename_country_inference_never_panics_and_discovers_past_48_files() {
+        assert_eq!(infer_country_code_from_name("éaaaa"), None);
+        assert_eq!(
+            infer_country_code_from_name("proton-us-free-1.CONF"),
+            Some("US")
+        );
+
+        let base = std::env::temp_dir().join(format!("sharecord-dl48-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        for i in 0..55 {
+            fs::write(base.join(format!("noise-{i:02}.txt")), b"x").unwrap();
+        }
+        let good_conf = format!(
+            "[Interface]\nPrivateKey = {SAMPLE_PRIV}\nAddress = 10.2.0.2/32\n[Peer]\nPublicKey = {SAMPLE_PUB}\nAllowedIPs = 0.0.0.0/0\nEndpoint = 185.159.157.2:51820\n"
+        );
+        let conf_path = base.join("zz-valid.conf");
+        fs::write(&conf_path, good_conf.as_bytes()).unwrap();
+        let found = discover_confs_in(&base);
+        assert_eq!(found, vec![conf_path]);
+
+        let huge_path = base.join("huge.conf");
+        fs::write(&huge_path, vec![b'#'; (MAX_CONF_BYTES as usize) + 16]).unwrap();
+        assert!(import_profile_file(&huge_path, &base).is_err());
 
         let _ = fs::remove_dir_all(&base);
     }

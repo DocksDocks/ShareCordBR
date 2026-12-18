@@ -98,14 +98,14 @@ pub fn run_captcha_webview(_url: &str, _data_dir: &Path) -> CaptchaWindowOutcome
 #[cfg(windows)]
 mod win_impl {
     use super::{CaptchaWebMessage, CaptchaWindowOutcome, parse_webview_captcha_message};
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::ffi::c_void;
     use std::fs;
     use std::path::Path;
     use std::rc::Rc;
     use std::sync::{Arc, Mutex, Once};
     use webview2_com::Microsoft::Web::WebView2::Win32::{
-        COREWEBVIEW2_COLOR, ICoreWebView2Controller, ICoreWebView2Controller2,
+        COREWEBVIEW2_COLOR, ICoreWebView2, ICoreWebView2Controller, ICoreWebView2Controller2,
     };
     use webview2_com::{
         CreateCoreWebView2ControllerCompletedHandler,
@@ -121,10 +121,10 @@ mod win_impl {
         CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
         GWLP_USERDATA, GetClientRect, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, IDC_ARROW,
         LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN,
-        SetWindowLongPtrW, TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY, WM_SIZE,
-        WNDCLASSW, WS_CAPTION, WS_OVERLAPPED, WS_SYSMENU, WS_VISIBLE,
+        SW_SHOW, SetWindowLongPtrW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE,
+        WM_DESTROY, WM_SIZE, WNDCLASSW, WS_CAPTION, WS_CLIPCHILDREN, WS_OVERLAPPED, WS_SYSMENU,
     };
-    use windows_core::{BOOL, Interface, PCWSTR, PWSTR, w};
+    use windows::core::{BOOL, Interface, PCWSTR, PWSTR, w};
 
     struct ComGuard;
     impl Drop for ComGuard {
@@ -135,6 +135,26 @@ mod win_impl {
 
     struct WindowState {
         controller: Rc<RefCell<Option<ICoreWebView2Controller>>>,
+        webview_token: Rc<RefCell<Option<(ICoreWebView2, i64)>>>,
+        destroyed: Cell<bool>,
+    }
+
+    fn close_controller_and_listener(
+        controller_slot: &RefCell<Option<ICoreWebView2Controller>>,
+        webview_slot: &RefCell<Option<(ICoreWebView2, i64)>>,
+    ) {
+        let listener = webview_slot.borrow_mut().take();
+        if let Some((webview, token)) = listener {
+            unsafe {
+                let _ = webview.remove_WebMessageReceived(token);
+            }
+        }
+        let ctrl = controller_slot.borrow_mut().take();
+        if let Some(ctrl) = ctrl {
+            unsafe {
+                let _ = ctrl.Close();
+            }
+        }
     }
 
     static CLASS_ONCE: Once = Once::new();
@@ -145,21 +165,34 @@ mod win_impl {
     }
 
     #[cfg(not(target_env = "msvc"))]
+    fn path_to_wide(path: &Path) -> Vec<u16> {
+        use std::os::windows::ffi::OsStrExt;
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    #[cfg(not(target_env = "msvc"))]
     fn create_env_with_options(
         user_data_folder: PCWSTR,
         data_dir: &Path,
         handler_raw: *mut c_void,
-    ) -> windows_core::Result<()> {
+    ) -> windows::core::Result<()> {
         use std::path::PathBuf;
         use std::sync::OnceLock;
-        use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-        use windows_core::{HRESULT, s};
+        use windows::Win32::System::LibraryLoader::{
+            GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW, LoadLibraryW,
+        };
+        use windows::core::{HRESULT, s};
 
         type CreateEnvFn =
             unsafe extern "system" fn(PCWSTR, PCWSTR, *mut c_void, *mut c_void) -> HRESULT;
 
-        static LOADER_FN: OnceLock<Option<CreateEnvFn>> = OnceLock::new();
-        let func = LOADER_FN.get_or_init(|| {
+        static LOADER_FN: OnceLock<CreateEnvFn> = OnceLock::new();
+        let create_fn = if let Some(&cached) = LOADER_FN.get() {
+            cached
+        } else {
             let mut candidates: Vec<PathBuf> = Vec::new();
             if let Ok(exe) = std::env::current_exe()
                 && let Some(dir) = exe.parent()
@@ -173,24 +206,30 @@ mod win_impl {
             let mut module = None;
             for path in candidates {
                 if path.is_file() {
-                    let wide = to_wide(&path.to_string_lossy());
+                    let wide = path_to_wide(&path);
                     if let Ok(h) = unsafe { LoadLibraryW(PCWSTR(wide.as_ptr())) } {
                         module = Some(h);
                         break;
                     }
                 }
             }
-            let hmod = module.or_else(|| unsafe { LoadLibraryW(w!("WebView2Loader.dll")) }.ok())?;
+            let hmod = module
+                .or_else(|| {
+                    unsafe {
+                        LoadLibraryExW(w!("WebView2Loader.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
+                    }
+                    .ok()
+                })
+                .ok_or_else(|| windows::core::Error::from(E_POINTER))?;
             let proc =
-                unsafe { GetProcAddress(hmod, s!("CreateCoreWebView2EnvironmentWithOptions")) }?;
+                unsafe { GetProcAddress(hmod, s!("CreateCoreWebView2EnvironmentWithOptions")) }
+                    .ok_or_else(|| windows::core::Error::from(E_POINTER))?;
             // Keep HMODULE intentionally loaded so WebView2 COM objects remain valid.
-            Some(unsafe {
+            let resolved = unsafe {
                 std::mem::transmute::<unsafe extern "system" fn() -> isize, CreateEnvFn>(proc)
-            })
-        });
-
-        let Some(create_fn) = *func else {
-            return Err(windows_core::Error::from(E_POINTER));
+            };
+            let _ = LOADER_FN.set(resolved);
+            resolved
         };
         unsafe {
             create_fn(
@@ -208,7 +247,7 @@ mod win_impl {
         user_data_folder: PCWSTR,
         _data_dir: &Path,
         handler: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler,
-    ) -> windows_core::Result<()> {
+    ) -> windows::core::Result<()> {
         use webview2_com::Microsoft::Web::WebView2::Win32::CreateCoreWebView2EnvironmentWithOptions;
         unsafe {
             CreateCoreWebView2EnvironmentWithOptions(
@@ -231,7 +270,8 @@ mod win_impl {
             WM_SIZE => {
                 if !ptr.is_null() {
                     let state = unsafe { &*ptr };
-                    if let Some(ctrl) = state.controller.borrow().as_ref() {
+                    let ctrl = state.controller.borrow().clone();
+                    if let Some(ctrl) = ctrl {
                         let mut rect = RECT::default();
                         unsafe {
                             let _ = GetClientRect(hwnd, &mut rect);
@@ -244,11 +284,7 @@ mod win_impl {
             WM_CLOSE => {
                 if !ptr.is_null() {
                     let state = unsafe { &*ptr };
-                    if let Some(ctrl) = state.controller.borrow_mut().take() {
-                        unsafe {
-                            let _ = ctrl.Close();
-                        }
-                    }
+                    close_controller_and_listener(&state.controller, &state.webview_token);
                 }
                 unsafe {
                     let _ = DestroyWindow(hwnd);
@@ -256,6 +292,10 @@ mod win_impl {
                 LRESULT(0)
             }
             WM_DESTROY => {
+                if !ptr.is_null() {
+                    let state = unsafe { &*ptr };
+                    state.destroyed.set(true);
+                }
                 unsafe { PostQuitMessage(0) };
                 LRESULT(0)
             }
@@ -319,7 +359,7 @@ mod win_impl {
                 WINDOW_EX_STYLE::default(),
                 CLASS_NAME,
                 PCWSTR(title_w.as_ptr()),
-                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
                 x,
                 y,
                 width,
@@ -345,8 +385,11 @@ mod win_impl {
 
         let controller_slot: Rc<RefCell<Option<ICoreWebView2Controller>>> =
             Rc::new(RefCell::new(None));
+        let webview_slot: Rc<RefCell<Option<(ICoreWebView2, i64)>>> = Rc::new(RefCell::new(None));
         let state_box = Box::new(WindowState {
             controller: Rc::clone(&controller_slot),
+            webview_token: Rc::clone(&webview_slot),
+            destroyed: Cell::new(false),
         });
         let state_ptr = Box::into_raw(state_box);
         unsafe {
@@ -361,37 +404,48 @@ mod win_impl {
             data_dir,
             &profile_dir,
             &controller_slot,
+            &webview_slot,
             &outcome,
         );
         if !init_ok {
-            unsafe {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                let _ = DestroyWindow(hwnd);
+            close_controller_and_listener(&controller_slot, &webview_slot);
+            if !unsafe { &*state_ptr }.destroyed.get() {
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
             }
             let mut msg = MSG::default();
-            while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+            while !unsafe { &*state_ptr }.destroyed.get()
+                && unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0
+            {
                 unsafe {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
             }
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            }
             drop(unsafe { Box::from_raw(state_ptr) });
             return CaptchaWindowOutcome::Unavailable;
         }
 
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = windows::Win32::Graphics::Gdi::UpdateWindow(hwnd);
+        }
+
         let mut msg = MSG::default();
-        while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+        while !unsafe { &*state_ptr }.destroyed.get()
+            && unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0
+        {
             unsafe {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
         }
 
-        if let Some(ctrl) = controller_slot.borrow_mut().take() {
-            unsafe {
-                let _ = ctrl.Close();
-            }
-        }
+        close_controller_and_listener(&controller_slot, &webview_slot);
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         }
@@ -406,6 +460,7 @@ mod win_impl {
         data_dir: &Path,
         profile_dir: &Path,
         controller_slot: &Rc<RefCell<Option<ICoreWebView2Controller>>>,
+        webview_slot: &Rc<RefCell<Option<(ICoreWebView2, i64)>>>,
         outcome: &Arc<Mutex<CaptchaWindowOutcome>>,
     ) -> bool {
         use std::sync::mpsc;
@@ -430,7 +485,7 @@ mod win_impl {
             }),
             Box::new(move |error_code, environment| {
                 error_code?;
-                let env = environment.ok_or_else(|| windows_core::Error::from(E_POINTER))?;
+                let env = environment.ok_or_else(|| windows::core::Error::from(E_POINTER))?;
                 let _ = env_tx.send(env);
                 Ok(())
             }),
@@ -451,7 +506,7 @@ mod win_impl {
             }),
             Box::new(move |error_code, controller| {
                 error_code?;
-                let ctrl = controller.ok_or_else(|| windows_core::Error::from(E_POINTER))?;
+                let ctrl = controller.ok_or_else(|| windows::core::Error::from(E_POINTER))?;
                 let _ = ctrl_tx.send(ctrl);
                 Ok(())
             }),
@@ -482,6 +537,9 @@ mod win_impl {
         }
 
         let Ok(webview) = (unsafe { controller.CoreWebView2() }) else {
+            unsafe {
+                let _ = controller.Close();
+            }
             return false;
         };
         if let Ok(settings) = unsafe { webview.Settings() } {
@@ -523,6 +581,9 @@ mod win_impl {
 
         let mut token = 0i64;
         if unsafe { webview.add_WebMessageReceived(&msg_handler, &mut token) }.is_err() {
+            unsafe {
+                let _ = controller.Close();
+            }
             return false;
         }
 
@@ -530,9 +591,14 @@ mod win_impl {
         let nav_res = unsafe { webview.Navigate(PCWSTR(url_pwstr.0)) };
         let _ = take_pwstr(url_pwstr);
         if nav_res.is_err() {
+            unsafe {
+                let _ = webview.remove_WebMessageReceived(token);
+                let _ = controller.Close();
+            }
             return false;
         }
 
+        *webview_slot.borrow_mut() = Some((webview, token));
         *controller_slot.borrow_mut() = Some(controller);
         true
     }

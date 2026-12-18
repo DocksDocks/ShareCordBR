@@ -1,6 +1,6 @@
 use golive_core::discord::{
     DiscordInstallation, TargetMode, discover_installations, relaunch_executables,
-    restore_legacy_asar_patch, stop_selected_processes,
+    restore_legacy_asar_patch, stop_selected_processes_with_cooldown,
 };
 use golive_core::proton::{
     PROTON_DOWNLOADS_URL, PROTON_SIGNUP_URL, ProtonAuthError, ProtonHumanVerification,
@@ -11,17 +11,17 @@ use golive_core::proton::{
 };
 use golive_core::routes::RoutingMode;
 use golive_core::settings::{
-    AppSettings, data_dir, load_settings, resolve_singbox_assets, save_settings,
+    AppSettings, data_dir, embedded_runtime_dir, load_settings, resolve_singbox_assets,
+    save_settings,
 };
 use golive_core::singbox::verify_singbox_binary;
 use golive_core::tunnel::{
-    DaemonStatus, build_and_validate_config, cleanup_stale_runtime, diagnose_tunnel,
-    probe_direct_tcp_rtt, probe_endpoint_rtt_ms, read_daemon_status,
-    start_tunnel_elevated_with_progress, stop_tunnel,
+    DaemonStatus, build_and_validate_config, diagnose_tunnel, probe_direct_tcp_rtt,
+    probe_endpoint_rtt_ms, read_daemon_status, start_tunnel_elevated_with_progress, stop_tunnel,
 };
 use golive_core::update::AppUpdateInfo;
 use golive_core::wireguard::{
-    WireGuardConfig, WireGuardSummary, discover_download_confs, import_profile_file,
+    WireGuardConfig, WireGuardSummary, discover_download_confs, import_profile_file_parsed,
     load_profile_file,
 };
 use rune::tok::{Family, TextStyle, motion, radius, space};
@@ -30,11 +30,45 @@ use rune::{
     SecretInput, Shape, TextEdit, Tray, TrayIcon, TrayItem, Tx, canvas, col, el, hex, oklch,
     oklcha, row, secret_input, spacer, text, text_input,
 };
-use std::path::PathBuf;
+use std::borrow::Cow;
+use std::fs;
+use std::path::{Path as StdPath, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
+
+#[derive(Default)]
+pub struct PollerWake {
+    lock: Mutex<u64>,
+    cv: Condvar,
+}
+
+impl PollerWake {
+    pub fn notify(&self) {
+        let mut g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        *g = g.wrapping_add(1);
+        self.cv.notify_all();
+    }
+
+    pub fn wait_timeout(&self, last_seq: &mut u64, timeout: Duration) {
+        let g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        if *g != *last_seq {
+            *last_seq = *g;
+            return;
+        }
+        let (g, _) = self
+            .cv
+            .wait_timeout(g, timeout)
+            .unwrap_or_else(|e| e.into_inner());
+        *last_seq = *g;
+    }
+}
+
+fn file_meta_stamp(path: &StdPath) -> Option<(u64, SystemTime)> {
+    let meta = fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()?))
+}
 
 const LICENSE_TEXT: &str = include_str!("../../../LICENSE");
 pub const TITLEBAR_HEIGHT: f32 = 44.0;
@@ -56,10 +90,14 @@ pub struct AppState {
     pub wg_summary: Option<WireGuardSummary>,
     pub peer_rtt_ms: Option<u32>,
     pub peer_rtt_endpoint: String,
+    pub peer_rtt_gen: u64,
+    pub peer_rtt_inflight: Option<String>,
     pub singbox_ready: bool,
+    pub singbox_stamp: Option<(PathBuf, u64, SystemTime)>,
     pub singbox_detail: String,
     pub daemon_status: Option<DaemonStatus>,
     pub busy: bool,
+    pub diag_busy: bool,
     pub busy_disconnecting: bool,
     pub busy_stage: String,
     pub cancel_connect: Arc<AtomicBool>,
@@ -83,8 +121,17 @@ pub struct AppState {
     pub proton_pending_session: Option<ProtonPendingSession>,
     pub proton_captcha_open: bool,
     pub proton_busy: bool,
+    pub proton_req_gen: u64,
     pub proton_error: Option<String>,
     pub watch_downloads_since: Arc<AtomicU64>,
+    pub poller_wake: Arc<PollerWake>,
+    pub startup_cleanup_lock: Arc<Mutex<()>>,
+    pub last_tray_active: Option<bool>,
+    pub cached_server_label: String,
+    pub cached_hero_location: String,
+    pub cached_tech_endpoint: String,
+    pub cached_install_summary: String,
+    pub cached_download_chips: Vec<(String, String, PathBuf)>,
     pub app_handle: Option<AppHandle<AppState>>,
     pub tray: Arc<Mutex<Option<Tray>>>,
     pub headless: bool,
@@ -92,14 +139,60 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(headless: bool) -> Self {
-        let dir = data_dir().unwrap_or_else(|_| std::env::temp_dir().join("ShareCordBR"));
+        let dir = if headless {
+            PathBuf::new()
+        } else {
+            data_dir().unwrap_or_else(|_| std::env::temp_dir().join("ShareCordBR"))
+        };
         let settings = if headless {
             AppSettings::default()
         } else {
-            cleanup_stale_runtime(&dir);
             load_settings(&dir)
         };
-        let mut state = Self {
+        let mut state = Self::from_parts(headless, dir, settings, None, false);
+        if !headless {
+            state.load_active_profile_summary();
+            state.daemon_status = read_daemon_status(&state.data_dir);
+            let emb_exe = embedded_runtime_dir(&state.data_dir).join("sing-box.exe");
+            if cfg!(feature = "embed-runtime")
+                && crate::embedded_runtime::is_stamp_valid(&state.data_dir, &emb_exe)
+            {
+                state.singbox_ready = true;
+                state.singbox_stamp =
+                    file_meta_stamp(&emb_exe).map(|(len, mtime)| (emb_exe, len, mtime));
+                state.singbox_detail = "sing-box 1.14.10 pronto".into();
+            }
+            state.recompute_cached_labels();
+        }
+        state
+    }
+
+    pub fn new_startup(
+        dir: PathBuf,
+        settings: AppSettings,
+        initial_status: Option<DaemonStatus>,
+        singbox_stamp_ready: bool,
+    ) -> Self {
+        let mut state = Self::from_parts(false, dir, settings, initial_status, singbox_stamp_ready);
+        state.load_active_profile_summary();
+        if singbox_stamp_ready {
+            let emb_exe = embedded_runtime_dir(&state.data_dir).join("sing-box.exe");
+            state.singbox_stamp =
+                file_meta_stamp(&emb_exe).map(|(len, mtime)| (emb_exe, len, mtime));
+            state.singbox_detail = "sing-box 1.14.10 pronto".into();
+        }
+        state.recompute_cached_labels();
+        state
+    }
+
+    fn from_parts(
+        headless: bool,
+        dir: PathBuf,
+        settings: AppSettings,
+        daemon_status: Option<DaemonStatus>,
+        singbox_ready: bool,
+    ) -> Self {
+        Self {
             settings,
             data_dir: dir,
             installs: Vec::new(),
@@ -107,10 +200,14 @@ impl AppState {
             wg_summary: None,
             peer_rtt_ms: None,
             peer_rtt_endpoint: String::new(),
-            singbox_ready: false,
+            peer_rtt_gen: 0,
+            peer_rtt_inflight: None,
+            singbox_ready,
+            singbox_stamp: None,
             singbox_detail: String::new(),
-            daemon_status: None,
+            daemon_status,
             busy: false,
+            diag_busy: false,
             busy_disconnecting: false,
             busy_stage: String::new(),
             cancel_connect: Arc::new(AtomicBool::new(false)),
@@ -134,16 +231,21 @@ impl AppState {
             proton_pending_session: None,
             proton_captcha_open: false,
             proton_busy: false,
+            proton_req_gen: 0,
             proton_error: None,
             watch_downloads_since: Arc::new(AtomicU64::new(0)),
+            poller_wake: Arc::new(PollerWake::default()),
+            startup_cleanup_lock: Arc::new(Mutex::new(())),
+            last_tray_active: None,
+            cached_server_label: String::new(),
+            cached_hero_location: String::new(),
+            cached_tech_endpoint: String::new(),
+            cached_install_summary: "Nenhum executável Discord localizado".into(),
+            cached_download_chips: Vec::new(),
             app_handle: None,
             tray: Arc::new(Mutex::new(None)),
             headless,
-        };
-        if !headless {
-            state.refresh_local_state();
         }
-        state
     }
 
     pub fn for_scene(scene: &str) -> Self {
@@ -226,6 +328,7 @@ impl AppState {
                 s.apply_demo_ready_scene(false, RoutingMode::Full);
             }
         }
+        s.recompute_cached_labels();
         s
     }
 
@@ -268,7 +371,7 @@ impl AppState {
             endpoint_host: "185.159.157.2".into(),
             endpoint_port: 51820,
             has_ipv6: false,
-            effective_mtu: 1400,
+            effective_mtu: 1420,
             client_addresses: vec!["10.2.0.2/32".into()],
             server_name: Some("US-FREE#42".into()),
             city: Some("Miami".into()),
@@ -309,77 +412,81 @@ impl AppState {
             .unwrap_or(1)
             .max(1);
         self.watch_downloads_since.store(now_ms, Ordering::Release);
+        self.poller_wake.notify();
     }
 
-    pub fn clear_proton_hv_state(&mut self) {
-        self.proton_hv = None;
-        self.proton_captcha_open = false;
-        if let Some(ps) = self.proton_pending_session.take()
-            && !self.headless
-        {
-            let _ = rune::task::spawn("proton-logout", move || logout_pending_session(ps));
-        }
-        if !self.headless {
-            cleanup_captcha_profile(&self.data_dir);
-        }
+    pub fn recompute_hero_location(&mut self) {
+        self.cached_hero_location = match &self.wg_summary {
+            Some(sum) => sum.hero_connection_label(self.peer_rtt_ms),
+            None => self
+                .daemon_status
+                .as_ref()
+                .map(|d| d.endpoint.clone())
+                .unwrap_or_default(),
+        };
     }
 
-    pub fn open_proton_modal(&mut self, fallback: bool) {
-        self.clear_proton_hv_state();
-        self.show_proton_modal = true;
-        self.proton_fallback_mode = fallback;
-        self.proton_force_login_form = false;
-        self.proton_error = None;
+    pub fn recompute_cached_labels(&mut self) {
+        if let Some(sum) = &self.wg_summary {
+            self.cached_server_label = sum.display_server_label();
+            let ipv6_note = if sum.has_ipv6 {
+                "IPv4 + IPv6"
+            } else {
+                "IPv4 (IPv6 bloqueado)"
+            };
+            self.cached_tech_endpoint = format!(
+                "Endpoint {} • MTU {} • {ipv6_note}",
+                sum.endpoint_display, sum.effective_mtu
+            );
+        } else {
+            self.cached_server_label.clear();
+            self.cached_tech_endpoint.clear();
+        }
+        self.recompute_hero_location();
+
+        self.cached_install_summary = if self.installs.is_empty() {
+            "Nenhum executável Discord localizado".to_owned()
+        } else {
+            self.installs
+                .iter()
+                .map(|inst| {
+                    let exe = inst
+                        .executable
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("Discord.exe");
+                    if inst.has_media_exe {
+                        format!("{exe} + discord_media ({})", inst.version)
+                    } else {
+                        format!("{exe} ({})", inst.version)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" | ")
+        };
+
+        self.cached_download_chips = self
+            .download_confs
+            .iter()
+            .take(2)
+            .map(|path| {
+                let fname = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("vpn.conf");
+                let short = if fname.chars().count() > 20 {
+                    let prefix: String = fname.chars().take(19).collect();
+                    format!("{prefix}…")
+                } else {
+                    fname.to_owned()
+                };
+                let label = format!("Usar {short}");
+                (short, label, path.clone())
+            })
+            .collect();
     }
 
-    pub fn close_proton_modal(&mut self) {
-        self.clear_proton_hv_state();
-        self.proton_password.clear_and_hide();
-        self.proton_2fa.clear();
-        self.proton_needs_2fa = false;
-        self.proton_busy = false;
-        self.proton_error = None;
-        self.proton_fallback_mode = false;
-        self.proton_force_login_form = false;
-        self.show_proton_modal = false;
-        self.watch_downloads_since.store(0, Ordering::Release);
-    }
-
-    pub fn refresh_local_state(&mut self) {
-        if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
-            self.installs =
-                discover_installations(&local, self.settings.custom_phoenix_exe.as_deref());
-        }
-        self.download_confs = discover_download_confs();
-        self.daemon_status = read_daemon_status(&self.data_dir);
-        if !self.headless {
-            self.saved_proton_account =
-                load_saved_proton_session_summary(&self.data_dir).map(|s| s.account_label);
-        }
-
-        match resolve_singbox_assets() {
-            Ok(assets) => match verify_singbox_binary(&assets.exe_path, &assets.manifest_path) {
-                Ok(()) => {
-                    self.singbox_ready = true;
-                    self.singbox_detail = "sing-box 1.14.10 pronto".into();
-                }
-                Err(e) => {
-                    self.singbox_ready = false;
-                    self.singbox_detail = e.clone();
-                    self.status_is_error = true;
-                    self.show_notice = true;
-                    self.status_message = e;
-                }
-            },
-            Err(e) => {
-                self.singbox_ready = false;
-                self.singbox_detail = e.clone();
-                self.status_is_error = true;
-                self.show_notice = true;
-                self.status_message = e;
-            }
-        }
-
+    fn load_active_profile_summary(&mut self) {
         if let Some(path) = &self.settings.active_profile_path {
             match load_profile_file(path) {
                 Ok(cfg) => {
@@ -394,7 +501,119 @@ impl AppState {
                     self.wg_summary = None;
                 }
             }
+        } else {
+            self.wg_summary = None;
         }
+    }
+
+    pub fn clear_proton_hv_state(&mut self) {
+        self.proton_hv = None;
+        self.proton_captcha_open = false;
+        let pending = self.proton_pending_session.take();
+        if !self.headless {
+            let dir = self.data_dir.clone();
+            if pending.is_some() || dir.join("captcha-webview").exists() {
+                let _ = rune::task::spawn("proton-cleanup", move || {
+                    if let Some(ps) = pending {
+                        logout_pending_session(ps);
+                    }
+                    cleanup_captcha_profile(&dir);
+                });
+            }
+        }
+    }
+
+    pub fn open_proton_modal(&mut self, fallback: bool) {
+        self.clear_proton_hv_state();
+        self.proton_req_gen = self.proton_req_gen.wrapping_add(1);
+        self.show_proton_modal = true;
+        self.proton_fallback_mode = fallback;
+        self.proton_force_login_form = false;
+        self.proton_error = None;
+    }
+
+    pub fn close_proton_modal(&mut self) {
+        self.proton_req_gen = self.proton_req_gen.wrapping_add(1);
+        self.clear_proton_hv_state();
+        self.proton_password.clear_and_hide();
+        self.proton_2fa.clear();
+        self.proton_needs_2fa = false;
+        self.proton_busy = false;
+        self.proton_error = None;
+        self.proton_fallback_mode = false;
+        self.proton_force_login_form = false;
+        self.show_proton_modal = false;
+        self.watch_downloads_since.store(0, Ordering::Release);
+        self.poller_wake.notify();
+    }
+
+    fn verify_singbox_cached(&mut self) {
+        match resolve_singbox_assets() {
+            Ok(assets) => {
+                let meta = file_meta_stamp(&assets.exe_path);
+                if let Some((len, mtime)) = meta
+                    && self
+                        .singbox_stamp
+                        .as_ref()
+                        .is_some_and(|(p, l, m)| p == &assets.exe_path && *l == len && *m == mtime)
+                {
+                    self.singbox_ready = true;
+                    self.singbox_detail = "sing-box 1.14.10 pronto".into();
+                    return;
+                }
+                let emb_exe = embedded_runtime_dir(&self.data_dir).join("sing-box.exe");
+                if cfg!(feature = "embed-runtime")
+                    && assets.exe_path == emb_exe
+                    && crate::embedded_runtime::is_stamp_valid(&self.data_dir, &assets.exe_path)
+                {
+                    self.singbox_ready = true;
+                    self.singbox_stamp = meta.map(|(len, mtime)| (assets.exe_path, len, mtime));
+                    self.singbox_detail = "sing-box 1.14.10 pronto".into();
+                    return;
+                }
+                match verify_singbox_binary(&assets.exe_path, &assets.manifest_path) {
+                    Ok(()) => {
+                        self.singbox_ready = true;
+                        self.singbox_stamp = meta.map(|(len, mtime)| (assets.exe_path, len, mtime));
+                        self.singbox_detail = "sing-box 1.14.10 pronto".into();
+                    }
+                    Err(e) => {
+                        self.singbox_ready = false;
+                        self.singbox_stamp = None;
+                        self.singbox_detail = e.clone();
+                        self.status_is_error = true;
+                        self.show_notice = true;
+                        self.status_message = e;
+                    }
+                }
+            }
+            Err(e) => {
+                self.singbox_ready = false;
+                self.singbox_stamp = None;
+                self.singbox_detail = e.clone();
+                self.status_is_error = true;
+                self.show_notice = true;
+                self.status_message = e;
+            }
+        }
+    }
+
+    pub fn refresh_local_state(&mut self) {
+        if self.headless {
+            self.recompute_cached_labels();
+            return;
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            self.installs =
+                discover_installations(&local, self.settings.custom_phoenix_exe.as_deref());
+        }
+        self.download_confs = discover_download_confs();
+        self.daemon_status = read_daemon_status(&self.data_dir);
+        self.saved_proton_account =
+            load_saved_proton_session_summary(&self.data_dir).map(|s| s.account_label);
+        self.verify_singbox_cached();
+        self.load_active_profile_summary();
+        self.recompute_cached_labels();
     }
 
     pub fn persist_settings(&self) {
@@ -403,13 +622,17 @@ impl AppState {
         }
     }
 
-    pub fn sync_tray(&self) {
+    pub fn sync_tray(&mut self) {
         let active = self.is_tunnel_active();
+        if self.last_tray_active == Some(active) {
+            return;
+        }
         if let Ok(guard) = self.tray.lock()
             && let Some(tray) = guard.as_ref()
         {
             let _ = tray.set_icon(build_tray_icon(active));
             tray.set_menu(build_tray_menu(active));
+            self.last_tray_active = Some(active);
         }
     }
 }
@@ -450,49 +673,55 @@ fn dist_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 
 
 pub fn build_tray_icon(active: bool) -> TrayIcon {
     const SIZE: u32 = 32;
-    let center = (SIZE as f32 - 1.0) * 0.5;
-    let base_rgb = if active {
-        [34.0_f32, 197.0, 94.0]
-    } else {
-        [91.0_f32, 104.0, 245.0]
-    };
+    static ACTIVE_PIXELS: OnceLock<Vec<u8>> = OnceLock::new();
+    static IDLE_PIXELS: OnceLock<Vec<u8>> = OnceLock::new();
+    let cache = if active { &ACTIVE_PIXELS } else { &IDLE_PIXELS };
+    let pixels = cache.get_or_init(|| {
+        let center = (SIZE as f32 - 1.0) * 0.5;
+        let base_rgb = if active {
+            [34.0_f32, 197.0, 94.0]
+        } else {
+            [91.0_f32, 104.0, 245.0]
+        };
 
-    let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let px = x as f32;
-            let py = y as f32;
-            // Rounded squircle SDF inside 32x32 grid
-            let dx = (px - center).abs() - 7.0;
-            let dy = (py - center).abs() - 7.0;
-            let outside = dx.max(0.0).hypot(dy.max(0.0));
-            let inside = dx.max(dy).min(0.0);
-            let sdf_box = outside + inside - 6.0;
-            let bg_cov = (0.75 - sdf_box).clamp(0.0, 1.0);
+        let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
+        for y in 0..SIZE {
+            for x in 0..SIZE {
+                let px = x as f32;
+                let py = y as f32;
+                // Rounded squircle SDF inside 32x32 grid
+                let dx = (px - center).abs() - 7.0;
+                let dy = (py - center).abs() - 7.0;
+                let outside = dx.max(0.0).hypot(dy.max(0.0));
+                let inside = dx.max(dy).min(0.0);
+                let sdf_box = outside + inside - 6.0;
+                let bg_cov = (0.75 - sdf_box).clamp(0.0, 1.0);
 
-            if bg_cov <= 0.0 {
-                continue;
+                if bg_cov <= 0.0 {
+                    continue;
+                }
+
+                // White upward share/upload chevron + stem
+                let d_stem = dist_to_segment(px, py, 15.5, 9.5, 15.5, 22.0);
+                let d_left = dist_to_segment(px, py, 10.0, 15.0, 15.5, 9.5);
+                let d_right = dist_to_segment(px, py, 15.5, 9.5, 21.0, 15.0);
+                let d_arrow = d_stem.min(d_left).min(d_right) - 1.45;
+                let arrow_cov = (0.65 - d_arrow).clamp(0.0, 1.0);
+
+                let r = base_rgb[0] * (1.0 - arrow_cov) + 255.0 * arrow_cov;
+                let g = base_rgb[1] * (1.0 - arrow_cov) + 255.0 * arrow_cov;
+                let b = base_rgb[2] * (1.0 - arrow_cov) + 255.0 * arrow_cov;
+
+                let idx = ((y * SIZE + x) * 4) as usize;
+                pixels[idx] = r.round() as u8;
+                pixels[idx + 1] = g.round() as u8;
+                pixels[idx + 2] = b.round() as u8;
+                pixels[idx + 3] = (bg_cov * 255.0).round() as u8;
             }
-
-            // White upward share/upload chevron + stem
-            let d_stem = dist_to_segment(px, py, 15.5, 9.5, 15.5, 22.0);
-            let d_left = dist_to_segment(px, py, 10.0, 15.0, 15.5, 9.5);
-            let d_right = dist_to_segment(px, py, 15.5, 9.5, 21.0, 15.0);
-            let d_arrow = d_stem.min(d_left).min(d_right) - 1.45;
-            let arrow_cov = (0.65 - d_arrow).clamp(0.0, 1.0);
-
-            let r = base_rgb[0] * (1.0 - arrow_cov) + 255.0 * arrow_cov;
-            let g = base_rgb[1] * (1.0 - arrow_cov) + 255.0 * arrow_cov;
-            let b = base_rgb[2] * (1.0 - arrow_cov) + 255.0 * arrow_cov;
-
-            let idx = ((y * SIZE + x) * 4) as usize;
-            pixels[idx] = r.round() as u8;
-            pixels[idx + 1] = g.round() as u8;
-            pixels[idx + 2] = b.round() as u8;
-            pixels[idx + 3] = (bg_cov * 255.0).round() as u8;
         }
-    }
-    TrayIcon::rgba(SIZE, SIZE, pixels)
+        pixels
+    });
+    TrayIcon::rgba(SIZE, SIZE, pixels.clone())
 }
 
 #[derive(Clone, Copy)]
@@ -678,15 +907,19 @@ fn brand_mark(p: Palette) -> El {
 }
 
 fn hero_power_icon(color: Color) -> El {
-    let mut ring: Vec<[f32; 2]> = Vec::with_capacity(28);
-    let start_deg = -48.0_f32;
-    let end_deg = 228.0_f32;
-    for i in 0..=26 {
-        let frac = i as f32 / 26.0;
-        let rad = (start_deg + (end_deg - start_deg) * frac).to_radians();
-        ring.push([12.0 + 7.5 * rad.cos(), 12.8 + 7.5 * rad.sin()]);
-    }
-    let shape = Shape::new().stroke(ring, 2.2, color).line(
+    static RING_PTS: OnceLock<Vec<[f32; 2]>> = OnceLock::new();
+    let ring = RING_PTS.get_or_init(|| {
+        let mut pts = Vec::with_capacity(28);
+        let start_deg = -48.0_f32;
+        let end_deg = 228.0_f32;
+        for i in 0..=26 {
+            let frac = i as f32 / 26.0;
+            let rad = (start_deg + (end_deg - start_deg) * frac).to_radians();
+            pts.push([12.0 + 7.5 * rad.cos(), 12.8 + 7.5 * rad.sin()]);
+        }
+        pts
+    });
+    let shape = Shape::new().stroke(ring.clone(), 2.2, color).line(
         [12.0, 3.2],
         [12.0, 11.2],
         2.2,
@@ -698,16 +931,11 @@ fn hero_power_icon(color: Color) -> El {
 }
 
 fn hero_check_icon(color: Color) -> El {
-    let mut ring: Vec<[f32; 2]> = Vec::with_capacity(34);
-    for i in 0..=32 {
-        let rad = (i as f32 / 32.0) * std::f32::consts::TAU;
-        ring.push([12.0 + 9.0 * rad.cos(), 12.0 + 9.0 * rad.sin()]);
-    }
-    let shape = Shape::new().stroke(ring, 1.8, color.alpha(0.45)).stroke(
-        vec![[7.8, 12.2], [10.8, 15.2], [16.5, 9.0]],
-        2.3,
-        color,
-    );
+    static CHECK_RING_PTS: OnceLock<Vec<[f32; 2]>> = OnceLock::new();
+    let ring = CHECK_RING_PTS.get_or_init(|| circle_pts(12.0, 12.0, 9.0, 32));
+    let shape = Shape::new()
+        .stroke(ring.clone(), 1.8, color.alpha(0.45))
+        .stroke(vec![[7.8, 12.2], [10.8, 15.2], [16.5, 9.0]], 2.3, color);
 
     canvas(shape).size(24.0, 24.0).a11y_hidden()
 }
@@ -739,27 +967,21 @@ fn gear_outer_path() -> &'static Path {
 }
 
 fn gear_icon(color: Color) -> El {
+    static GEAR_INNER_PTS: OnceLock<Vec<[f32; 2]>> = OnceLock::new();
+    let inner = GEAR_INNER_PTS.get_or_init(|| circle_pts(8.0, 8.0, 2.0, 24));
     let shape = Shape::new()
         .stroke_path(gear_outer_path(), 1.35, LineCap::Round, color)
-        .stroke_with(
-            circle_pts(8.0, 8.0, 2.0, 24),
-            true,
-            1.35,
-            LineCap::Round,
-            color,
-        );
+        .stroke_with(inner.clone(), true, 1.35, LineCap::Round, color);
     canvas(shape).size(16.0, 16.0).a11y_hidden()
 }
 
 fn update_icon(color: Color) -> El {
+    static UPDATE_CHEVRON: &[[f32; 2]] = &[[4.2, 6.4], [7.0, 9.2], [9.8, 6.4]];
+    static UPDATE_TRAY: &[[f32; 2]] = &[[2.5, 10.0], [2.5, 11.7], [11.5, 11.7], [11.5, 10.0]];
     let shape = Shape::new()
         .line([7.0, 2.2], [7.0, 9.0], 1.6, LineCap::Round, color)
-        .stroke(vec![[4.2, 6.4], [7.0, 9.2], [9.8, 6.4]], 1.6, color)
-        .stroke(
-            vec![[2.5, 10.0], [2.5, 11.7], [11.5, 11.7], [11.5, 10.0]],
-            1.5,
-            color,
-        );
+        .stroke(UPDATE_CHEVRON.to_vec(), 1.6, color)
+        .stroke(UPDATE_TRAY.to_vec(), 1.5, color);
     canvas(shape).size(14.0, 14.0).a11y_hidden()
 }
 
@@ -905,11 +1127,11 @@ fn render_hero_card(s: &AppState, p: Palette, active: bool) -> El {
         p.indigo
     };
 
-    let (title, subtitle) = if s.busy {
+    let (title, subtitle): (&'static str, Cow<'_, str>) = if s.busy {
         let stage = if s.busy_stage.trim().is_empty() {
-            "Aplicando configuração de rede do túnel.".to_owned()
+            Cow::Borrowed("Aplicando configuração de rede do túnel.")
         } else {
-            s.busy_stage.clone()
+            Cow::Borrowed(s.busy_stage.as_str())
         };
         (
             if s.busy_disconnecting {
@@ -921,31 +1143,33 @@ fn render_hero_card(s: &AppState, p: Palette, active: bool) -> El {
         )
     } else if active {
         let sub = match s.settings.routing_mode {
-            RoutingMode::Full => "Go Live, câmera e voz do Discord pela VPN".to_owned(),
+            RoutingMode::Full => Cow::Borrowed("Go Live, câmera e voz do Discord pela VPN"),
             RoutingMode::SplitVoiceBr => {
                 let streams = s
                     .daemon_status
                     .as_ref()
                     .map_or(0, |d| d.active_stream_routes);
                 match streams {
-                    0 => "Go Live pela VPN • Voz direta no Brasil".to_owned(),
-                    1 => "Go Live pela VPN (1 stream ativa) • Voz no Brasil".to_owned(),
-                    n => format!("Go Live pela VPN ({n} streams ativas) • Voz no Brasil"),
+                    0 => Cow::Borrowed("Go Live pela VPN • Voz direta no Brasil"),
+                    1 => Cow::Borrowed("Go Live pela VPN (1 stream ativa) • Voz no Brasil"),
+                    n => Cow::Owned(format!(
+                        "Go Live pela VPN ({n} streams ativas) • Voz no Brasil"
+                    )),
                 }
             }
         };
         ("Conectado", sub)
     } else if has_conf {
-        let target_text = match s.settings.target_mode {
-            TargetMode::Normal => "Discord Normal",
-            TargetMode::Phoenix => "Discord Phoenix",
-            TargetMode::Both => "Discord Normal e Phoenix",
+        let sub = match s.settings.target_mode {
+            TargetMode::Normal => "Pronto para Discord Normal",
+            TargetMode::Phoenix => "Pronto para Discord Phoenix",
+            TargetMode::Both => "Pronto para Discord Normal e Phoenix",
         };
-        ("Desconectado", format!("Pronto para {target_text}"))
+        ("Desconectado", Cow::Borrowed(sub))
     } else {
         (
             "Configure uma VPN grátis",
-            "Entre com Proton VPN Free ou importe qualquer arquivo .conf WireGuard.".to_owned(),
+            Cow::Borrowed("Entre com Proton VPN Free ou importe qualquer arquivo .conf WireGuard."),
         )
     };
 
@@ -986,7 +1210,7 @@ fn render_hero_card(s: &AppState, p: Palette, active: bool) -> El {
                 .items_center()
                 .child(text(title).font(T_HERO).color(p.text))
                 .child(
-                    text(subtitle)
+                    text(subtitle.as_ref())
                         .font(T_SUBTITLE)
                         .color(p.text_secondary)
                         .wrap(),
@@ -994,14 +1218,7 @@ fn render_hero_card(s: &AppState, p: Palette, active: bool) -> El {
         );
 
     if active && !s.busy {
-        let loc_text = match &s.wg_summary {
-            Some(sum) => sum.hero_connection_label(s.peer_rtt_ms),
-            None => s
-                .daemon_status
-                .as_ref()
-                .map(|d| d.endpoint.clone())
-                .unwrap_or_default(),
-        };
+        let loc_text = s.cached_hero_location.as_str();
         if !loc_text.is_empty() {
             card = card.child(
                 row()
@@ -1198,11 +1415,24 @@ fn render_settings_card(s: &AppState, p: Palette) -> El {
         .fill(p.surface)
         .border(p.hair, p.border);
 
-    // Row 1: Discord client selector + subtle status dots
-    let has_normal = s.installs.iter().any(|i| !i.kind.is_phoenix());
-    let has_phoenix = s.installs.iter().any(|i| i.kind.is_phoenix());
-    let normal_running = s.installs.iter().any(|i| !i.kind.is_phoenix() && i.running);
-    let phoenix_running = s.installs.iter().any(|i| i.kind.is_phoenix() && i.running);
+    // Row 1: Discord client selector + subtle status dots (single pass over installs)
+    let mut has_normal = false;
+    let mut has_phoenix = false;
+    let mut normal_running = false;
+    let mut phoenix_running = false;
+    let mut has_legacy_asar = false;
+    for inst in &s.installs {
+        if inst.kind.is_phoenix() {
+            has_phoenix = true;
+            phoenix_running |= inst.running;
+        } else {
+            has_normal = true;
+            normal_running |= inst.running;
+        }
+        if inst.has_legacy_asar_patch && inst.resources_dir.is_some() {
+            has_legacy_asar = true;
+        }
+    }
 
     let mut status_row = row().gap(8.0).center_y();
     if !has_normal && !has_phoenix {
@@ -1250,33 +1480,41 @@ fn render_settings_card(s: &AppState, p: Palette) -> El {
 
     card = card.child(discord_row);
 
-    if let Some(res_dir) = s
-        .installs
-        .iter()
-        .find_map(|i| i.has_legacy_asar_patch.then_some(i.resources_dir.clone()))
-        .flatten()
-    {
+    if has_legacy_asar {
         let restore_btn = compact_button(
             "btn-restore-legacy",
             "Restaurar Discord",
             BtnTone::Amber,
             p,
             !s.busy,
-            move |s, _| match restore_legacy_asar_patch(&res_dir) {
-                Ok(true) => {
-                    s.refresh_local_state();
-                    s.status_is_error = false;
-                    s.show_notice = true;
-                    s.status_message = "Backup restaurado. O Discord voltou ao original.".into();
-                }
-                Ok(false) => {
+            |s, _| {
+                let Some(res_dir) = s
+                    .installs
+                    .iter()
+                    .find_map(|i| i.has_legacy_asar_patch.then_some(i.resources_dir.clone()))
+                    .flatten()
+                else {
                     s.show_notice = true;
                     s.status_message = "Nenhum backup antigo encontrado.".into();
-                }
-                Err(e) => {
-                    s.status_is_error = true;
-                    s.show_notice = true;
-                    s.status_message = e;
+                    return;
+                };
+                match restore_legacy_asar_patch(&res_dir) {
+                    Ok(true) => {
+                        s.refresh_local_state();
+                        s.status_is_error = false;
+                        s.show_notice = true;
+                        s.status_message =
+                            "Backup restaurado. O Discord voltou ao original.".into();
+                    }
+                    Ok(false) => {
+                        s.show_notice = true;
+                        s.status_message = "Nenhum backup antigo encontrado.".into();
+                    }
+                    Err(e) => {
+                        s.status_is_error = true;
+                        s.show_notice = true;
+                        s.status_message = e;
+                    }
                 }
             },
         );
@@ -1301,9 +1539,10 @@ fn render_settings_card(s: &AppState, p: Palette) -> El {
     card = card.child(hairline(p));
 
     // Row 2: VPN profile (Proton login shortcut or WireGuard .conf import)
-    let profile_desc = match &s.wg_summary {
-        Some(sum) => sum.display_server_label(),
-        None => "Arraste .conf ou entre com Proton".into(),
+    let profile_desc = if s.wg_summary.is_some() {
+        s.cached_server_label.as_str()
+    } else {
+        "Arraste .conf ou entre com Proton"
     };
     let import_label = if s.wg_summary.is_some() {
         "Trocar .conf"
@@ -1352,7 +1591,8 @@ fn render_settings_card(s: &AppState, p: Palette) -> El {
 
     card = card.child(vpn_row);
 
-    if !s.download_confs.is_empty() {
+    if !s.cached_download_chips.is_empty() {
+        const DL_CHIP_KEYS: [&str; 2] = ["dl-conf-0", "dl-conf-1"];
         let mut dl_row = row()
             .key("downloads-confs-row")
             .w_full()
@@ -1361,23 +1601,12 @@ fn render_settings_card(s: &AppState, p: Palette) -> El {
             .gap(6.0)
             .center_y()
             .child(text("Em Downloads:").font(T_CAPTION).color(p.text_muted));
-        for (i, path) in s.download_confs.iter().take(2).enumerate() {
-            let fname = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("vpn.conf")
-                .to_owned();
-            let short = if fname.chars().count() > 20 {
-                let prefix: String = fname.chars().take(19).collect();
-                format!("{prefix}…")
-            } else {
-                fname
-            };
+        for (i, (short, aria_label, path)) in s.cached_download_chips.iter().enumerate() {
             let p_clone = path.clone();
             let mut chip = row()
-                .key(format!("dl-conf-{i}"))
+                .key(DL_CHIP_KEYS[i])
                 .role("button")
-                .label(format!("Usar {short}"))
+                .label(aria_label.as_str())
                 .h(24.0)
                 .px(8.0)
                 .center()
@@ -1392,8 +1621,14 @@ fn render_settings_card(s: &AppState, p: Palette) -> El {
                     },
                 );
             }
-            dl_row =
-                dl_row.child(chip.child(text(short).font(T_CAPTION).color(p.text).a11y_hidden()));
+            dl_row = dl_row.child(
+                chip.child(
+                    text(short.as_str())
+                        .font(T_CAPTION)
+                        .color(p.text)
+                        .a11y_hidden(),
+                ),
+            );
         }
         card = card.child(dl_row);
     }
@@ -1427,19 +1662,22 @@ fn render_settings_card(s: &AppState, p: Palette) -> El {
 
 fn target_segmented(p: Palette, current: TargetMode, enabled: bool) -> El {
     let modes = [
-        (TargetMode::Normal, "Normal"),
-        (TargetMode::Phoenix, "Phoenix"),
-        (TargetMode::Both, "Ambos"),
+        (TargetMode::Normal, "Normal", "target-Normal"),
+        (TargetMode::Phoenix, "Phoenix", "target-Phoenix"),
+        (TargetMode::Both, "Ambos", "target-Ambos"),
     ];
     let (w, h, pad) = (204.0, 30.0, 3.0);
     let seg = (w - 2.0 * pad) / 3.0;
-    let idx = modes.iter().position(|(m, _)| *m == current).unwrap_or(2);
+    let idx = modes
+        .iter()
+        .position(|(m, _, _)| *m == current)
+        .unwrap_or(2);
 
     let mut segs = row().key("target-segments");
-    for (i, (m, label)) in modes.into_iter().enumerate() {
+    for (i, (m, label, key)) in modes.into_iter().enumerate() {
         let selected = i == idx;
         let mut cell = el()
-            .key(format!("target-{label}"))
+            .key(key)
             .role("segment")
             .label(label)
             .checked(selected)
@@ -1494,18 +1732,21 @@ fn target_segmented(p: Palette, current: TargetMode, enabled: bool) -> El {
 
 fn routing_segmented(p: Palette, current: RoutingMode, enabled: bool) -> El {
     let modes = [
-        (RoutingMode::Full, "Na VPN"),
-        (RoutingMode::SplitVoiceBr, "Direta BR"),
+        (RoutingMode::Full, "Na VPN", "mode-Na VPN"),
+        (RoutingMode::SplitVoiceBr, "Direta BR", "mode-Direta BR"),
     ];
     let (w, h, pad) = (176.0, 30.0, 3.0);
     let seg = (w - 2.0 * pad) / 2.0;
-    let idx = modes.iter().position(|(m, _)| *m == current).unwrap_or(0);
+    let idx = modes
+        .iter()
+        .position(|(m, _, _)| *m == current)
+        .unwrap_or(0);
 
     let mut segs = row().key("routing-segments");
-    for (i, (m, label)) in modes.into_iter().enumerate() {
+    for (i, (m, label, key)) in modes.into_iter().enumerate() {
         let selected = i == idx;
         let mut cell = el()
-            .key(format!("mode-{label}"))
+            .key(key)
             .role("segment")
             .label(label)
             .checked(selected)
@@ -1638,48 +1879,19 @@ fn render_settings_modal(s: &AppState, p: Palette) -> El {
         .continuous_corners()
         .fill(p.well);
 
-    if let Some(sum) = &s.wg_summary {
-        let ipv6_note = if sum.has_ipv6 {
-            "IPv4 + IPv6"
-        } else {
-            "IPv4 (IPv6 bloqueado)"
-        };
+    if !s.cached_tech_endpoint.is_empty() {
         tech_box = tech_box.child(
-            text(format!(
-                "Endpoint {} • MTU {} • {ipv6_note}",
-                sum.endpoint_display, sum.effective_mtu
-            ))
-            .font(T_MONO)
-            .color(p.text_secondary)
-            .w_full()
-            .wrap(),
+            text(s.cached_tech_endpoint.as_str())
+                .font(T_MONO)
+                .color(p.text_secondary)
+                .w_full()
+                .wrap(),
         );
     }
 
-    let install_summary = if s.installs.is_empty() {
-        "Nenhum executável Discord localizado".to_owned()
-    } else {
-        s.installs
-            .iter()
-            .map(|inst| {
-                let exe = inst
-                    .executable
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("Discord.exe");
-                if inst.has_media_exe {
-                    format!("{exe} + discord_media ({})", inst.version)
-                } else {
-                    format!("{exe} ({})", inst.version)
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" | ")
-    };
-
     tech_box = tech_box
         .child(
-            text(install_summary)
+            text(s.cached_install_summary.as_str())
                 .font(T_MONO)
                 .color(p.text_muted)
                 .w_full()
@@ -1691,7 +1903,7 @@ fn render_settings_modal(s: &AppState, p: Palette) -> El {
                 .color(p.text_muted),
         );
 
-    let can_diag = !s.busy && s.singbox_ready && s.wg_summary.is_some();
+    let can_diag = !s.busy && !s.diag_busy && s.singbox_ready && s.wg_summary.is_some();
     let tools_row = row()
         .key("settings-tools-row")
         .w_full()
@@ -2551,39 +2763,60 @@ pub fn refresh_peer_rtt_async(s: &mut AppState) {
     if s.peer_rtt_endpoint == endpoint_display && s.peer_rtt_ms.is_some() {
         return;
     }
+    if s.peer_rtt_inflight.as_deref() == Some(endpoint_display.as_str()) {
+        return;
+    }
     let Some(handle) = s.app_handle.clone() else {
         return;
     };
     let host = sum.endpoint_host.clone();
     let port = sum.endpoint_port;
-    s.peer_rtt_endpoint = endpoint_display.clone();
-    s.peer_rtt_ms = None;
+    s.peer_rtt_gen = s.peer_rtt_gen.wrapping_add(1);
+    let rtt_gen = s.peer_rtt_gen;
+    if s.peer_rtt_endpoint != endpoint_display {
+        s.peer_rtt_ms = None;
+        s.peer_rtt_endpoint = endpoint_display.clone();
+        s.recompute_hero_location();
+    }
+    s.peer_rtt_inflight = Some(endpoint_display.clone());
 
-    let _ = std::thread::Builder::new()
+    let spawned = std::thread::Builder::new()
         .name("probe-peer-rtt".into())
         .spawn(move || {
             let rtt = probe_endpoint_rtt_ms(&host, port);
             handle.update(move |s: &mut AppState, _| {
-                if s.peer_rtt_endpoint == endpoint_display {
+                if s.peer_rtt_gen == rtt_gen && s.peer_rtt_endpoint == endpoint_display {
+                    s.peer_rtt_inflight = None;
                     s.peer_rtt_ms = rtt;
+                    s.recompute_hero_location();
                 }
             });
         });
+    if spawned.is_err() {
+        s.peer_rtt_inflight = None;
+    }
 }
 
 fn import_selected_conf(s: &mut AppState, src: PathBuf) {
-    match import_profile_file(&src, &s.data_dir) {
-        Ok(dest) => {
+    match import_profile_file_parsed(&src, &s.data_dir) {
+        Ok((dest, cfg)) => {
             let fname = dest
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("perfil.conf")
                 .to_owned();
+            let sum = cfg.summary(fname.clone());
+            let endpoint_changed = s.peer_rtt_endpoint != sum.endpoint_display;
             s.settings.active_profile_path = Some(dest);
             s.persist_settings();
-            s.refresh_local_state();
-            s.peer_rtt_endpoint.clear();
-            s.peer_rtt_ms = None;
+            s.wg_summary = Some(sum);
+            if endpoint_changed {
+                s.peer_rtt_gen = s.peer_rtt_gen.wrapping_add(1);
+                s.peer_rtt_inflight = None;
+                s.peer_rtt_endpoint.clear();
+                s.peer_rtt_ms = None;
+            }
+            s.recompute_cached_labels();
             refresh_peer_rtt_async(s);
             s.status_is_error = false;
             s.show_notice = true;
@@ -2684,11 +2917,13 @@ fn submit_proton_login_async(s: &mut AppState) {
     let pending = s.proton_pending_session.take();
     let remember_session = s.proton_remember_session;
 
+    s.proton_req_gen = s.proton_req_gen.wrapping_add(1);
+    let req_gen = s.proton_req_gen;
     s.proton_busy = true;
     s.proton_error = None;
     let data_dir = s.data_dir.clone();
 
-    let _ = rune::task::spawn("proton-login", move || {
+    let spawn_res = rune::task::spawn("proton-login", move || {
         let result = login_and_generate_profile_with_options(
             &email,
             &password,
@@ -2701,33 +2936,59 @@ fn submit_proton_login_async(s: &mut AppState) {
         drop(password);
 
         handle.update(move |s: &mut AppState, tx| {
-            handle_proton_profile_result(s, tx, result);
+            handle_proton_profile_result(s, tx, req_gen, result);
         });
     });
+    if spawn_res.is_err() {
+        s.proton_busy = false;
+        s.proton_error = Some("Não foi possível iniciar o login agora. Tente novamente.".into());
+    }
 }
 
 fn handle_proton_profile_result(
     s: &mut AppState,
     tx: &mut Tx,
+    req_gen: u64,
     result: Result<golive_core::proton::ProtonGeneratedProfile, ProtonAuthError>,
 ) {
+    if req_gen != s.proton_req_gen {
+        if let Err(
+            ProtonAuthError::HumanVerificationRequired {
+                pending_session: Some(ps),
+                ..
+            }
+            | ProtonAuthError::HumanVerificationIncomplete {
+                pending_session: Some(ps),
+                ..
+            },
+        ) = result
+            && !s.headless
+        {
+            let ps = *ps;
+            let _ = rune::task::spawn("proton-stale-logout", move || logout_pending_session(ps));
+        }
+        return;
+    }
     s.proton_busy = false;
     match result {
         Ok(generated) => {
-            s.clear_proton_hv_state();
             s.close_proton_modal();
             if generated.session_saved {
                 s.saved_proton_account = generated.account_label;
             }
             s.settings.active_profile_path = Some(generated.profile_path);
             s.persist_settings();
-            s.refresh_local_state();
+            s.load_active_profile_summary();
+            s.peer_rtt_gen = s.peer_rtt_gen.wrapping_add(1);
+            s.peer_rtt_inflight = None;
             if let (Some(rtt), Some(sum)) = (generated.measured_rtt_ms, s.wg_summary.as_ref()) {
                 s.peer_rtt_endpoint = sum.endpoint_display.clone();
                 s.peer_rtt_ms = Some(rtt);
+                s.recompute_cached_labels();
             } else {
                 s.peer_rtt_endpoint.clear();
                 s.peer_rtt_ms = None;
+                s.recompute_cached_labels();
                 refresh_peer_rtt_async(s);
             }
             s.status_is_error = false;
@@ -2801,16 +3062,22 @@ fn refresh_saved_proton_async(s: &mut AppState) {
     let Some(handle) = s.app_handle.clone() else {
         return;
     };
+    s.proton_req_gen = s.proton_req_gen.wrapping_add(1);
+    let req_gen = s.proton_req_gen;
     s.proton_busy = true;
     s.proton_error = None;
     let data_dir = s.data_dir.clone();
 
-    let _ = rune::task::spawn("proton-refresh", move || {
+    let spawn_res = rune::task::spawn("proton-refresh", move || {
         let result = refresh_saved_proton_profile(&data_dir);
         handle.update(move |s: &mut AppState, tx| {
-            handle_proton_profile_result(s, tx, result);
+            handle_proton_profile_result(s, tx, req_gen, result);
         });
     });
+    if spawn_res.is_err() {
+        s.proton_busy = false;
+        s.proton_error = Some("Não foi possível atualizar o servidor agora.".into());
+    }
 }
 
 fn logout_saved_proton_async(s: &mut AppState) {
@@ -2820,19 +3087,28 @@ fn logout_saved_proton_async(s: &mut AppState) {
     let Some(handle) = s.app_handle.clone() else {
         return;
     };
+    s.proton_req_gen = s.proton_req_gen.wrapping_add(1);
+    let req_gen = s.proton_req_gen;
     s.proton_busy = true;
     s.proton_error = None;
     let data_dir = s.data_dir.clone();
 
-    let _ = rune::task::spawn("proton-logout-saved", move || {
+    let spawn_res = rune::task::spawn("proton-logout-saved", move || {
         logout_saved_proton_session(&data_dir);
         handle.update(move |s: &mut AppState, _| {
+            if req_gen != s.proton_req_gen {
+                return;
+            }
             s.proton_busy = false;
             s.saved_proton_account = None;
             s.proton_force_login_form = false;
             s.proton_error = None;
         });
     });
+    if spawn_res.is_err() {
+        s.proton_busy = false;
+        s.proton_error = Some("Não foi possível sair da conta agora.".into());
+    }
 }
 
 pub fn toggle_tunnel_async(s: &mut AppState) {
@@ -2859,6 +3135,7 @@ pub fn toggle_tunnel_async(s: &mut AppState) {
     let settings = s.settings.clone();
     let installs = s.installs.clone();
     let cancel = Arc::clone(&s.cancel_connect);
+    let cleanup_lock = Arc::clone(&s.startup_cleanup_lock);
 
     if currently_active {
         let h_stage = handle.clone();
@@ -2877,8 +3154,11 @@ pub fn toggle_tunnel_async(s: &mut AppState) {
                                 discover_installations(&l, settings.custom_phoenix_exe.as_deref())
                             })
                             .unwrap_or_else(|| installs.clone());
-                        stopped_exes =
-                            stop_selected_processes(settings.target_mode, &live_installs);
+                        stopped_exes = stop_selected_processes_with_cooldown(
+                            settings.target_mode,
+                            &live_installs,
+                            0,
+                        );
                     }
                     h_stage.update(|s: &mut AppState, _| {
                         s.busy_stage = "Encerrando túnel…".into();
@@ -2890,17 +3170,22 @@ pub fn toggle_tunnel_async(s: &mut AppState) {
                         });
                         relaunch_executables(&stopped_exes);
                     }
-                    res
+                    let daemon_status = read_daemon_status(&data_dir);
+                    (res, daemon_status)
                 }));
-                let res = match outcome {
-                    Ok(r) => r,
-                    Err(_) => Err("Erro interno inesperado ao desconectar o túnel.".into()),
+                let (res, daemon_status) = match outcome {
+                    Ok(pair) => pair,
+                    Err(_) => (
+                        Err("Erro interno inesperado ao desconectar o túnel.".into()),
+                        read_daemon_status(&data_dir),
+                    ),
                 };
                 handle.update(move |s: &mut AppState, _| {
                     s.busy = false;
                     s.busy_disconnecting = false;
                     s.busy_stage.clear();
-                    s.refresh_local_state();
+                    s.daemon_status = daemon_status;
+                    s.recompute_hero_location();
                     match res {
                         Ok(()) => {
                             s.status_is_error = false;
@@ -2913,6 +3198,7 @@ pub fn toggle_tunnel_async(s: &mut AppState) {
                         }
                     }
                     s.sync_tray();
+                    s.poller_wake.notify();
                 });
             });
         if let Err(err) = spawned {
@@ -2940,6 +3226,7 @@ pub fn toggle_tunnel_async(s: &mut AppState) {
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let wg: WireGuardConfig = load_profile_file(&profile_path)?;
                     let assets = resolve_singbox_assets()?;
+                    let _startup_guard = cleanup_lock.lock().unwrap_or_else(|e| e.into_inner());
                     start_tunnel_elevated_with_progress(
                         &data_dir,
                         &wg,
@@ -2955,6 +3242,7 @@ pub fn toggle_tunnel_async(s: &mut AppState) {
                             });
                         },
                     )?;
+                    drop(_startup_guard);
                     if settings.auto_restart_discord {
                         h_stage.update(|s: &mut AppState, _| {
                             s.busy_stage = "Reiniciando Discord…".into();
@@ -2965,8 +3253,11 @@ pub fn toggle_tunnel_async(s: &mut AppState) {
                                 discover_installations(&l, settings.custom_phoenix_exe.as_deref())
                             })
                             .unwrap_or_else(|| installs.clone());
-                        let stopped_exes =
-                            stop_selected_processes(settings.target_mode, &live_installs);
+                        let stopped_exes = stop_selected_processes_with_cooldown(
+                            settings.target_mode,
+                            &live_installs,
+                            80,
+                        );
                         if !stopped_exes.is_empty() {
                             relaunch_executables(&stopped_exes);
                         }
@@ -2977,19 +3268,24 @@ pub fn toggle_tunnel_async(s: &mut AppState) {
                     Ok(r) => r,
                     Err(_) => Err("Erro interno inesperado ao iniciar o túnel.".into()),
                 };
+                let daemon_status = read_daemon_status(&data_dir);
 
                 handle.update(move |s: &mut AppState, _| {
                     s.busy = false;
                     s.busy_disconnecting = false;
                     s.busy_stage.clear();
-                    s.refresh_local_state();
+                    s.daemon_status = daemon_status;
+                    s.recompute_hero_location();
                     match result {
                         Ok(()) => {
                             s.status_is_error = false;
                             s.show_notice = false;
-                            s.peer_rtt_endpoint.clear();
-                            s.peer_rtt_ms = None;
-                            refresh_peer_rtt_async(s);
+                            if let Some(sum) = s.wg_summary.as_ref()
+                                && (s.peer_rtt_endpoint != sum.endpoint_display
+                                    || s.peer_rtt_ms.is_none())
+                            {
+                                refresh_peer_rtt_async(s);
+                            }
                         }
                         Err(e) => {
                             s.status_is_error = true;
@@ -2998,6 +3294,7 @@ pub fn toggle_tunnel_async(s: &mut AppState) {
                         }
                     }
                     s.sync_tray();
+                    s.poller_wake.notify();
                 });
             });
         if let Err(err) = spawned {
@@ -3012,7 +3309,7 @@ pub fn toggle_tunnel_async(s: &mut AppState) {
 }
 
 fn validate_config_async(s: &mut AppState) {
-    if s.busy {
+    if s.busy || s.diag_busy {
         return;
     }
     let Some(profile_path) = s.settings.active_profile_path.clone() else {
@@ -3024,7 +3321,7 @@ fn validate_config_async(s: &mut AppState) {
     let Some(handle) = s.app_handle.clone() else {
         return;
     };
-    s.busy = true;
+    s.diag_busy = true;
     s.status_is_error = false;
     s.show_notice = true;
     s.status_message = "Validando perfil WireGuard…".into();
@@ -3032,8 +3329,9 @@ fn validate_config_async(s: &mut AppState) {
     let settings = s.settings.clone();
     let installs = s.installs.clone();
 
-    let _ = rune::task::spawn("validate-config", move || {
-        let res = (|| -> Result<String, String> {
+    let spawn_res = rune::task::spawn("validate-config", move || {
+        let res = std::thread::scope(|scope| -> Result<String, String> {
+            let rtt_handle = scope.spawn(|| probe_direct_tcp_rtt("1.1.1.1", 443));
             let wg = load_profile_file(&profile_path)?;
             let assets = resolve_singbox_assets()?;
             let _ = build_and_validate_config(
@@ -3043,15 +3341,15 @@ fn validate_config_async(s: &mut AppState) {
                 &installs,
                 &assets,
             )?;
-            let rtt = probe_direct_tcp_rtt("1.1.1.1", 443);
+            let rtt = rtt_handle.join().ok().flatten();
             Ok(match rtt {
                 Some(ms) => format!("Perfil válido (ping base: {ms} ms)."),
                 None => "Perfil válido.".into(),
             })
-        })();
+        });
 
         handle.update(move |s: &mut AppState, _| {
-            s.busy = false;
+            s.diag_busy = false;
             s.show_notice = true;
             match res {
                 Ok(msg) => {
@@ -3065,10 +3363,16 @@ fn validate_config_async(s: &mut AppState) {
             }
         });
     });
+    if spawn_res.is_err() {
+        s.diag_busy = false;
+        s.status_is_error = true;
+        s.show_notice = true;
+        s.status_message = "Não foi possível iniciar a validação agora.".into();
+    }
 }
 
 fn diagnose_tunnel_async(s: &mut AppState) {
-    if s.busy {
+    if s.busy || s.diag_busy {
         return;
     }
     let Some(profile_path) = s.settings.active_profile_path.clone() else {
@@ -3080,20 +3384,20 @@ fn diagnose_tunnel_async(s: &mut AppState) {
     let Some(handle) = s.app_handle.clone() else {
         return;
     };
-    s.busy = true;
+    s.diag_busy = true;
     s.status_is_error = false;
     s.show_notice = true;
     s.status_message = "Testando conexão e latência…".into();
 
     let data_dir = s.data_dir.clone();
-    let _ = rune::task::spawn("diagnose-tunnel", move || {
+    let spawn_res = rune::task::spawn("diagnose-tunnel", move || {
         let res = load_profile_file(&profile_path).map(|wg| {
             let diag = diagnose_tunnel(&wg, &data_dir);
             diag.format_summary()
         });
 
         handle.update(move |s: &mut AppState, _| {
-            s.busy = false;
+            s.diag_busy = false;
             s.show_notice = true;
             match res {
                 Ok((msg, is_err)) => {
@@ -3107,6 +3411,12 @@ fn diagnose_tunnel_async(s: &mut AppState) {
             }
         });
     });
+    if spawn_res.is_err() {
+        s.diag_busy = false;
+        s.status_is_error = true;
+        s.show_notice = true;
+        s.status_message = "Não foi possível iniciar o diagnóstico agora.".into();
+    }
 }
 
 #[cfg(test)]

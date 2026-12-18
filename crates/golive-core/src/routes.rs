@@ -32,10 +32,15 @@ impl RoutingMode {
     }
 
     pub fn from_cli(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "full" | "completo" => Some(Self::Full),
-            "split" | "split-voice-br" => Some(Self::SplitVoiceBr),
-            _ => None,
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("full") || trimmed.eq_ignore_ascii_case("completo") {
+            Some(Self::Full)
+        } else if trimmed.eq_ignore_ascii_case("split")
+            || trimmed.eq_ignore_ascii_case("split-voice-br")
+        {
+            Some(Self::SplitVoiceBr)
+        } else {
+            None
         }
     }
 }
@@ -75,25 +80,19 @@ impl IpPrefix {
 
     pub fn masked(self) -> Self {
         match self {
-            Self::V4(v4, bits) => {
-                let mask = if bits == 0 { 0 } else { !0u32 << (32 - bits) };
-                Self::V4(Ipv4Addr::from(u32::from(v4) & mask), bits)
-            }
-            Self::V6(v6, bits) => {
-                let mask = if bits == 0 { 0 } else { !0u128 << (128 - bits) };
-                Self::V6(Ipv6Addr::from(u128::from(v6) & mask), bits)
-            }
+            Self::V4(v4, bits) => Self::V4(Ipv4Addr::from(u32::from(v4) & v4_mask(bits)), bits),
+            Self::V6(v6, bits) => Self::V6(Ipv6Addr::from(u128::from(v6) & v6_mask(bits)), bits),
         }
     }
 
     pub fn contains(&self, ip: IpAddr) -> bool {
         match (*self, ip) {
             (Self::V4(net, bits), IpAddr::V4(addr)) => {
-                let mask = if bits == 0 { 0 } else { !0u32 << (32 - bits) };
+                let mask = v4_mask(bits);
                 (u32::from(net) & mask) == (u32::from(addr) & mask)
             }
             (Self::V6(net, bits), IpAddr::V6(addr)) => {
-                let mask = if bits == 0 { 0 } else { !0u128 << (128 - bits) };
+                let mask = v6_mask(bits);
                 (u128::from(net) & mask) == (u128::from(addr) & mask)
             }
             _ => false,
@@ -112,6 +111,7 @@ impl IpPrefix {
     }
 
     pub fn halves(self) -> (Self, Self) {
+        debug_assert!(!self.is_single_ip(), "cannot halve a single-IP prefix");
         match self {
             Self::V4(v4, bits) => {
                 let next_bits = bits + 1;
@@ -142,6 +142,31 @@ impl IpPrefix {
     }
 }
 
+#[inline]
+const fn v4_mask(bits: u8) -> u32 {
+    if bits == 0 { 0 } else { !0u32 << (32 - bits) }
+}
+
+#[inline]
+const fn v6_mask(bits: u8) -> u128 {
+    if bits == 0 { 0 } else { !0u128 << (128 - bits) }
+}
+
+pub const GATEWAY_PREFIXES: &[IpPrefix] = &[
+    IpPrefix::V4(Ipv4Addr::new(162, 159, 128, 0), 20),
+    IpPrefix::V6(
+        Ipv6Addr::new(0x2606, 0x4700, 0x0007, 0, 0, 0, 0xa29f, 0x8000),
+        116,
+    ),
+];
+
+pub const MEDIA_PREFIXES: &[IpPrefix] = &[
+    IpPrefix::V4(Ipv4Addr::new(104, 29, 128, 0), 18),
+    IpPrefix::V4(Ipv4Addr::new(66, 22, 192, 0), 18),
+    IpPrefix::V4(Ipv4Addr::new(195, 62, 89, 0), 24),
+    IpPrefix::V6(Ipv6Addr::new(0x2a0e, 0x5940, 0, 0, 0, 0, 0, 0), 29),
+];
+
 pub const DISCORD_GATEWAY_PREFIXES: &[&str] = &["162.159.128.0/20", "2606:4700:7::a29f:8000/116"];
 
 pub const DISCORD_MEDIA_PREFIXES: &[&str] = &[
@@ -153,19 +178,23 @@ pub const DISCORD_MEDIA_PREFIXES: &[&str] = &[
 
 pub const DISCORD_GATEWAY_HOSTS: &[&str] = &[
     "discord.com",
+    "discordapp.com",
+    "ptb.discord.com",
+    "canary.discord.com",
     "gateway.discord.gg",
     "discord.gg",
     "remote-auth-gateway.discord.gg",
-    "updates.discord.com",
 ];
 
 pub const DISCORD_DIRECT_HOSTS: &[&str] = &[
-    "discordapp.com",
     "cdn.discordapp.com",
     "media.discordapp.net",
     "images-ext-1.discordapp.net",
     "images-ext-2.discordapp.net",
-    "discord.media",
+    "updates.discord.com",
+    "dl.discordapp.net",
+    "dl-ptb.discordapp.net",
+    "dl-canary.discordapp.net",
     "latency.discord.media",
 ];
 
@@ -178,43 +207,68 @@ pub struct ResolvedDiscordHosts {
 pub fn is_public_routable(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
-            !v4.is_loopback()
-                && !v4.is_private()
-                && !v4.is_link_local()
-                && !v4.is_multicast()
-                && !v4.is_unspecified()
-                && !v4.is_broadcast()
+            if v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+            {
+                return false;
+            }
+            let [a, b, c, _] = v4.octets();
+            // Reject CGNAT (100.64.0.0/10), IETF protocol (192.0.0.0/24),
+            // TEST-NET-1/2/3, and benchmarking (198.18.0.0/15).
+            !((a == 100 && (64..=127).contains(&b))
+                || (a == 192 && b == 0 && (c == 0 || c == 2))
+                || (a == 198 && (b == 18 || b == 19))
+                || (a == 198 && b == 51 && c == 100)
+                || (a == 203 && b == 0 && c == 113))
         }
         IpAddr::V6(v6) => {
-            !v6.is_loopback()
-                && !v6.is_unspecified()
-                && !v6.is_multicast()
-                && !v6.is_unicast_link_local()
-                && !v6.is_unique_local()
+            if v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.is_unicast_link_local()
+                || v6.is_unique_local()
+            {
+                return false;
+            }
+            let segs = v6.segments();
+            // Reject documentation (2001:db8::/32) and IPv4-mapped (::ffff:0:0/96).
+            !((segs[0] == 0x2001 && segs[1] == 0x0db8) || v6.to_ipv4_mapped().is_some())
         }
     }
 }
 
 pub fn resolve_discord_hosts() -> ResolvedDiscordHosts {
+    let total = DISCORD_GATEWAY_HOSTS.len() + DISCORD_DIRECT_HOSTS.len();
+    let results: Vec<(bool, Vec<IpAddr>)> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(total);
+        for &host in DISCORD_GATEWAY_HOSTS {
+            handles.push(scope.spawn(move || (true, resolve_host_public_ips(host))));
+        }
+        for &host in DISCORD_DIRECT_HOSTS {
+            handles.push(scope.spawn(move || (false, resolve_host_public_ips(host))));
+        }
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    });
+
     let mut gateway_ips = BTreeSet::new();
-    for host in DISCORD_GATEWAY_HOSTS {
-        if let Ok(addrs) = (*host, 443u16).to_socket_addrs() {
-            for sock in addrs {
-                let ip = sock.ip();
-                if is_public_routable(ip) {
-                    gateway_ips.insert(ip);
-                }
+    for (is_gateway, ips) in &results {
+        if *is_gateway {
+            for &ip in ips {
+                gateway_ips.insert(ip);
             }
         }
     }
 
     let mut direct_only_ips = BTreeSet::new();
-    for host in DISCORD_DIRECT_HOSTS {
-        if let Ok(addrs) = (*host, 443u16).to_socket_addrs() {
-            for sock in addrs {
-                let ip = sock.ip();
+    for (is_gateway, ips) in results {
+        if !is_gateway {
+            for ip in ips {
                 // Any IP shared with gateway/API stays inside the tunnel.
-                if is_public_routable(ip) && !gateway_ips.contains(&ip) {
+                if !gateway_ips.contains(&ip) {
                     direct_only_ips.insert(ip);
                 }
             }
@@ -227,79 +281,139 @@ pub fn resolve_discord_hosts() -> ResolvedDiscordHosts {
     }
 }
 
+fn resolve_host_public_ips(host: &str) -> Vec<IpAddr> {
+    let Ok(addrs) = (host, 443u16).to_socket_addrs() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for sock in addrs {
+        let ip = sock.ip();
+        if is_public_routable(ip) {
+            out.push(ip);
+        }
+    }
+    out
+}
+
 pub fn gateway_prefixes() -> Vec<IpPrefix> {
-    DISCORD_GATEWAY_PREFIXES
-        .iter()
-        .filter_map(|p| IpPrefix::parse(p).ok())
-        .collect()
+    GATEWAY_PREFIXES.to_vec()
 }
 
 pub fn media_prefixes() -> Vec<IpPrefix> {
-    DISCORD_MEDIA_PREFIXES
-        .iter()
-        .filter_map(|p| IpPrefix::parse(p).ok())
-        .collect()
+    MEDIA_PREFIXES.to_vec()
 }
 
 pub fn full_mode_prefixes(resolved: &ResolvedDiscordHosts) -> Vec<IpPrefix> {
-    let mut set = BTreeSet::new();
-    for p in gateway_prefixes() {
-        set.insert(p);
-    }
-    for p in media_prefixes() {
-        set.insert(p);
-    }
-    for ip in resolved
+    let mut out = Vec::with_capacity(
+        GATEWAY_PREFIXES.len()
+            + MEDIA_PREFIXES.len()
+            + resolved.gateway_ips.len()
+            + resolved.direct_only_ips.len(),
+    );
+    out.extend_from_slice(GATEWAY_PREFIXES);
+    out.extend_from_slice(MEDIA_PREFIXES);
+    for &ip in resolved
         .gateway_ips
         .iter()
         .chain(resolved.direct_only_ips.iter())
     {
-        if !set.iter().any(|p| p.contains(*ip)) {
-            set.insert(IpPrefix::from_ip(*ip));
+        if !GATEWAY_PREFIXES.iter().any(|p| p.contains(ip))
+            && !MEDIA_PREFIXES.iter().any(|p| p.contains(ip))
+        {
+            out.push(IpPrefix::from_ip(ip));
         }
     }
-    set.into_iter().collect()
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
+/// Returns base split-mode prefixes without carving `direct_only_ips`:
+/// `sing-box` handles CDN/assets/updates/latency via TCP/QUIC-443 SNI `direct` rules,
+/// keeping permanent Windows FIB entries down to ~2 routes instead of ~110.
 pub fn split_base_prefixes(resolved: &ResolvedDiscordHosts) -> Vec<IpPrefix> {
-    let mut base: BTreeSet<IpPrefix> = gateway_prefixes().into_iter().collect();
-    for ip in &resolved.gateway_ips {
-        if !base.iter().any(|p| p.contains(*ip)) {
-            base.insert(IpPrefix::from_ip(*ip));
+    let mut out = Vec::with_capacity(GATEWAY_PREFIXES.len() + resolved.gateway_ips.len());
+    out.extend_from_slice(GATEWAY_PREFIXES);
+    for &ip in &resolved.gateway_ips {
+        if !GATEWAY_PREFIXES.iter().any(|p| p.contains(ip)) {
+            out.push(IpPrefix::from_ip(ip));
         }
     }
-    let prefixes: Vec<IpPrefix> = base.into_iter().collect();
-    let exclude: Vec<IpAddr> = resolved.direct_only_ips.iter().copied().collect();
-    exclude_addrs(&prefixes, &exclude)
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 pub fn exclude_addrs(prefixes: &[IpPrefix], excluded: &[IpAddr]) -> Vec<IpPrefix> {
-    let mut out = Vec::new();
-    for &prefix in prefixes {
-        carve(prefix.masked(), excluded, &mut out);
+    if excluded.is_empty() {
+        let mut out = Vec::with_capacity(prefixes.len());
+        for &p in prefixes {
+            out.push(p.masked());
+        }
+        out.sort_unstable();
+        out.dedup();
+        return out;
     }
-    let unique: BTreeSet<IpPrefix> = out.into_iter().collect();
-    unique.into_iter().collect()
+
+    let mut ex_v4: Vec<u32> = Vec::new();
+    let mut ex_v6: Vec<u128> = Vec::new();
+    for &ip in excluded {
+        match ip {
+            IpAddr::V4(v4) => ex_v4.push(u32::from(v4)),
+            IpAddr::V6(v6) => ex_v6.push(u128::from(v6)),
+        }
+    }
+    ex_v4.sort_unstable();
+    ex_v4.dedup();
+    ex_v6.sort_unstable();
+    ex_v6.dedup();
+
+    let mut out = Vec::with_capacity(prefixes.len());
+    let mut stack: Vec<IpPrefix> = Vec::with_capacity(128);
+    for &prefix in prefixes {
+        stack.push(prefix.masked());
+        while let Some(cur) = stack.pop() {
+            let has_excluded = match cur {
+                IpPrefix::V4(net, bits) => {
+                    if ex_v4.is_empty() {
+                        false
+                    } else {
+                        let base = u32::from(net);
+                        let end = base | !v4_mask(bits);
+                        let idx = ex_v4.partition_point(|&x| x < base);
+                        idx < ex_v4.len() && ex_v4[idx] <= end
+                    }
+                }
+                IpPrefix::V6(net, bits) => {
+                    if ex_v6.is_empty() {
+                        false
+                    } else {
+                        let base = u128::from(net);
+                        let end = base | !v6_mask(bits);
+                        let idx = ex_v6.partition_point(|&x| x < base);
+                        idx < ex_v6.len() && ex_v6[idx] <= end
+                    }
+                }
+            };
+            if !has_excluded {
+                out.push(cur);
+            } else if !cur.is_single_ip() {
+                let (low, high) = cur.halves();
+                stack.push(high);
+                stack.push(low);
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 pub fn exclude_peer_ip(prefixes: &[IpPrefix], peer_ip: Option<IpAddr>) -> Vec<IpPrefix> {
     match peer_ip {
-        Some(ip) => exclude_addrs(prefixes, &[ip]),
-        None => prefixes.to_vec(),
+        Some(ip) if prefixes.iter().any(|p| p.contains(ip)) => exclude_addrs(prefixes, &[ip]),
+        _ => prefixes.to_vec(),
     }
-}
-
-fn carve(prefix: IpPrefix, excluded: &[IpAddr], out: &mut Vec<IpPrefix>) {
-    if !excluded.iter().any(|ip| prefix.contains(*ip)) {
-        out.push(prefix);
-        return;
-    }
-    if prefix.is_single_ip() {
-        return;
-    }
-    let (low, high) = prefix.halves();
-    carve(low, excluded, out);
-    carve(high, excluded, out);
 }
 
 #[cfg(test)]
@@ -329,19 +443,35 @@ mod tests {
     }
 
     #[test]
-    fn split_mode_keeps_shared_gateway_ips_and_excludes_direct_only_ips() {
+    fn carves_ipv6_29_iteratively_without_stack_overflow() {
+        let p = IpPrefix::parse("2a0e:5940::/29").unwrap();
+        let voice_v6: IpAddr = "2a0e:5940:1234::1".parse().unwrap();
+        let stream_v6: IpAddr = "2a0e:5940:1234::2".parse().unwrap();
+
+        let carved = exclude_addrs(&[p], &[voice_v6]);
+        assert_eq!(carved.len(), 99);
+        assert!(!carved.iter().any(|c| c.contains(voice_v6)));
+        assert!(carved.iter().any(|c| c.contains(stream_v6)));
+    }
+
+    #[test]
+    fn split_mode_keeps_minimal_uncarved_gateway_prefixes_and_extra_gateway_ips() {
         let shared: IpAddr = "162.159.128.233".parse().unwrap();
+        let extra_gw: IpAddr = "198.51.100.1".parse().unwrap();
         let cdn_only: IpAddr = "162.159.133.234".parse().unwrap();
         let latency_v4: IpAddr = "104.16.10.20".parse().unwrap();
 
         let mut resolved = ResolvedDiscordHosts::default();
         resolved.gateway_ips.insert(shared);
+        resolved.gateway_ips.insert(extra_gw);
         resolved.direct_only_ips.insert(cdn_only);
         resolved.direct_only_ips.insert(latency_v4);
 
         let split = split_base_prefixes(&resolved);
+        // Base stays compact: only the 2 static gateway blocks + 1 out-of-range gateway /32.
+        assert_eq!(split.len(), 3);
         assert!(split.iter().any(|p| p.contains(shared)));
-        assert!(!split.iter().any(|p| p.contains(cdn_only)));
+        assert!(split.iter().any(|p| p.contains(extra_gw)));
         assert!(!split.iter().any(|p| p.contains(latency_v4)));
         // Media blocks must NOT be statically routed in split base mode.
         let sample_voice: IpAddr = "104.29.142.225".parse().unwrap();
@@ -349,12 +479,44 @@ mod tests {
     }
 
     #[test]
+    fn const_prefixes_match_string_constants() {
+        let gw_parsed: Vec<IpPrefix> = DISCORD_GATEWAY_PREFIXES
+            .iter()
+            .map(|s| IpPrefix::parse(s).unwrap())
+            .collect();
+        let media_parsed: Vec<IpPrefix> = DISCORD_MEDIA_PREFIXES
+            .iter()
+            .map(|s| IpPrefix::parse(s).unwrap())
+            .collect();
+        assert_eq!(GATEWAY_PREFIXES, gw_parsed.as_slice());
+        assert_eq!(MEDIA_PREFIXES, media_parsed.as_slice());
+    }
+
+    #[test]
+    fn rejects_non_global_cgnat_testnet_and_mapped_ips() {
+        assert!(!is_public_routable("100.64.0.1".parse().unwrap()));
+        assert!(!is_public_routable("192.0.0.1".parse().unwrap()));
+        assert!(!is_public_routable("192.0.2.1".parse().unwrap()));
+        assert!(!is_public_routable("198.18.0.1".parse().unwrap()));
+        assert!(!is_public_routable("198.51.100.1".parse().unwrap()));
+        assert!(!is_public_routable("203.0.113.1".parse().unwrap()));
+        assert!(!is_public_routable("2001:db8::1".parse().unwrap()));
+        assert!(!is_public_routable("::ffff:192.168.1.1".parse().unwrap()));
+        assert!(is_public_routable("162.159.128.233".parse().unwrap()));
+        assert!(is_public_routable(
+            "2606:4700:7::a29f:8000".parse().unwrap()
+        ));
+    }
+
+    #[test]
     fn exclude_peer_ip_carves_endpoint_without_dropping_neighbors() {
         let block = IpPrefix::parse("104.29.142.0/24").unwrap();
         let peer_ip: IpAddr = "104.29.142.42".parse().unwrap();
         let neighbor_ip: IpAddr = "104.29.142.43".parse().unwrap();
+        let outside_ip: IpAddr = "185.159.157.2".parse().unwrap();
 
         assert_eq!(exclude_peer_ip(&[block], None), vec![block]);
+        assert_eq!(exclude_peer_ip(&[block], Some(outside_ip)), vec![block]);
 
         let filtered = exclude_peer_ip(&[block], Some(peer_ip));
         assert!(!filtered.iter().any(|p| p.contains(peer_ip)));

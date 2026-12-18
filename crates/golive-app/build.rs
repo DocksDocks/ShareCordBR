@@ -35,9 +35,10 @@ fn embed_singbox_runtime() {
     let cached_deflate = singbox_dir.join("sing-box.exe.deflate");
     let cached_manifest = singbox_dir.join(".deflate-manifest.json");
     let manifest_bytes = fs::read(&singbox_manifest).expect("read singbox-manifest.json");
+    let expected_stamp = [b"deflate-best-v2\n".as_slice(), manifest_bytes.as_slice()].concat();
 
     let cache_hit = cached_deflate.is_file()
-        && fs::read(&cached_manifest).ok().as_deref() == Some(manifest_bytes.as_slice());
+        && fs::read(&cached_manifest).ok().as_deref() == Some(expected_stamp.as_slice());
 
     if cache_hit {
         fs::copy(&cached_deflate, &out_deflate).expect("copy cached sing-box.exe.deflate");
@@ -47,7 +48,7 @@ fn embed_singbox_runtime() {
         let compress_to = |dest: &std::path::Path| -> io::Result<()> {
             let mut reader = BufReader::new(File::open(&singbox_exe)?);
             let out_file = File::create(dest)?;
-            let mut encoder = DeflateEncoder::new(BufWriter::new(out_file), Compression::new(6));
+            let mut encoder = DeflateEncoder::new(BufWriter::new(out_file), Compression::best());
             io::copy(&mut reader, &mut encoder)?;
             let mut writer = encoder.finish()?;
             writer.flush()
@@ -58,7 +59,7 @@ fn embed_singbox_runtime() {
                 let _ = fs::remove_file(&cached_deflate);
             }
             if fs::rename(&tmp_deflate, &cached_deflate).is_ok() {
-                let _ = fs::write(&cached_manifest, &manifest_bytes);
+                let _ = fs::write(&cached_manifest, &expected_stamp);
                 fs::copy(&cached_deflate, &out_deflate)
                     .expect("copy newly cached sing-box.exe.deflate");
             } else {

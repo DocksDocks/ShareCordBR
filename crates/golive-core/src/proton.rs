@@ -1,8 +1,10 @@
+use crate::settings::{atomic_replace_file, unique_temp_path};
 use crate::wireguard::parse_wireguard_conf;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use ed25519_dalek::SigningKey;
 use proton_srp::{SRPAuth, SRPProofB64, SrpHashVersion};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha512};
@@ -658,7 +660,9 @@ pub fn select_free_servers(logicals: &[ProtonLogicalServer]) -> Vec<ProtonServer
             if p.status != 1 || p.x25519_public_key.trim().is_empty() {
                 return None;
             }
-            p.effective_entry_ip().map(|ip| (p, ip.to_owned()))
+            let ip = p.effective_entry_ip()?;
+            ip.parse::<IpAddr>().ok()?;
+            Some((p, ip.to_owned()))
         }) else {
             continue;
         };
@@ -681,38 +685,103 @@ pub fn select_free_servers(logicals: &[ProtonLogicalServer]) -> Vec<ProtonServer
         });
     }
     list.sort_by_key(|s| {
-        let overloaded = s.load >= 90;
-        let load_penalty_km = (s.load.clamp(0, 100) as u64) * 20;
+        let load = s.load.clamp(0, 100) as u64;
+        let overloaded = load >= 85;
+        let load_penalty_km = if load <= 60 {
+            0
+        } else if load <= 80 {
+            (load - 60) * 30
+        } else {
+            600 + (load - 80) * 120
+        };
         let effective_km = (s.distance_km as u64).saturating_add(load_penalty_km);
-        (overloaded, effective_km, s.score_x100, s.load)
+        (overloaded, effective_km, s.score_x100, load)
     });
     list
 }
 
+fn score_server_probe(
+    cand: &ProtonServer,
+    samples: &[u32],
+    total_probes: usize,
+) -> (bool, u32, u32) {
+    let mut sorted = samples.to_vec();
+    sorted.sort_unstable();
+    let min_rtt = sorted[0];
+    let max_rtt = sorted[sorted.len() - 1];
+    let median_rtt = sorted[sorted.len() / 2];
+    let spread = max_rtt.saturating_sub(min_rtt);
+    let jitter_penalty = spread.saturating_sub(15) / 2;
+    let missed = total_probes.saturating_sub(sorted.len()) as u32;
+    let loss_penalty = missed.saturating_mul(120);
+    let load = cand.load.clamp(0, 100) as u32;
+    let load_penalty = if load <= 60 {
+        0
+    } else if load <= 75 {
+        (load - 60) * 3
+    } else if load <= 85 {
+        45 + (load - 75) * 6
+    } else {
+        105 + (load - 85) * 12
+    };
+    let overloaded = load >= 90;
+    let rank_ms = median_rtt
+        .saturating_add(jitter_penalty)
+        .saturating_add(loss_penalty)
+        .saturating_add(load_penalty);
+    (overloaded, rank_ms, median_rtt)
+}
+
 fn pick_best_server_for_brazil(candidates: Vec<ProtonServer>) -> Option<ProtonServer> {
+    const MAX_BATCH: usize = 18;
+    const MAX_PASS1_CITIES: usize = 12;
+    const PROBES_PER_HOST: usize = 3;
+
     let fallback_first = candidates.first().cloned()?;
-    let mut probe_batch: Vec<ProtonServer> = Vec::with_capacity(12);
+    let mut probe_batch: Vec<ProtonServer> = Vec::with_capacity(MAX_BATCH);
     let mut city_counts: std::collections::HashMap<(String, String), usize> =
         std::collections::HashMap::new();
     let mut seen_ips: HashSet<String> = HashSet::new();
 
+    // Pass 1: 1 server per distinct city across up to 12 cities for wide submarine-cable diversity.
     for cand in &candidates {
-        if probe_batch.len() >= 12 {
+        if probe_batch.len() >= MAX_BATCH || city_counts.len() >= MAX_PASS1_CITIES {
             break;
         }
-        let city_key = (cand.country.clone(), cand.city.to_ascii_lowercase());
-        let count = city_counts.get(&city_key).copied().unwrap_or(0);
-        if count < 2
-            && (count > 0 || city_counts.len() < 6)
-            && seen_ips.insert(cand.entry_ip.clone())
-        {
-            city_counts.insert(city_key, count + 1);
+        let city_label = if cand.city.trim().is_empty() {
+            cand.name.to_ascii_lowercase()
+        } else {
+            cand.city.to_ascii_lowercase()
+        };
+        let city_key = (cand.country.clone(), city_label);
+        if !city_counts.contains_key(&city_key) && seen_ips.insert(cand.entry_ip.clone()) {
+            city_counts.insert(city_key, 1);
             probe_batch.push(cand.clone());
         }
     }
-    if probe_batch.len() < 12 {
+    // Pass 2: 2nd server per city for redundancy.
+    if probe_batch.len() < MAX_BATCH {
         for cand in &candidates {
-            if probe_batch.len() >= 12 {
+            if probe_batch.len() >= MAX_BATCH {
+                break;
+            }
+            let city_label = if cand.city.trim().is_empty() {
+                cand.name.to_ascii_lowercase()
+            } else {
+                cand.city.to_ascii_lowercase()
+            };
+            let city_key = (cand.country.clone(), city_label);
+            let count = city_counts.get(&city_key).copied().unwrap_or(0);
+            if count < 2 && seen_ips.insert(cand.entry_ip.clone()) {
+                city_counts.insert(city_key, count + 1);
+                probe_batch.push(cand.clone());
+            }
+        }
+    }
+    // Pass 3: fill remaining slots in ranked order.
+    if probe_batch.len() < MAX_BATCH {
+        for cand in &candidates {
+            if probe_batch.len() >= MAX_BATCH {
                 break;
             }
             if seen_ips.insert(cand.entry_ip.clone()) {
@@ -721,49 +790,77 @@ fn pick_best_server_for_brazil(candidates: Vec<ProtonServer>) -> Option<ProtonSe
         }
     }
 
-    let handles: Vec<_> = probe_batch
-        .into_iter()
-        .filter_map(|cand| {
-            let ip: IpAddr = cand.entry_ip.parse().ok()?;
-            Some(thread::spawn(move || {
-                let addr = SocketAddr::new(ip, 443);
-                let mut best_rtt: Option<u32> = None;
-                for _ in 0..2 {
-                    let start = Instant::now();
-                    let got_reply =
-                        match TcpStream::connect_timeout(&addr, Duration::from_millis(900)) {
-                            Ok(_) => true,
-                            Err(e) => e.kind() == std::io::ErrorKind::ConnectionRefused,
-                        };
-                    if got_reply {
-                        let rtt_ms = start.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
-                        best_rtt = Some(best_rtt.map_or(rtt_ms, |prev| prev.min(rtt_ms)));
-                    }
+    let (tx, rx) = std::sync::mpsc::channel::<Option<(ProtonServer, Vec<u32>)>>();
+    let mut spawned = 0usize;
+    for cand in probe_batch {
+        let Ok(ip) = cand.entry_ip.parse::<IpAddr>() else {
+            continue;
+        };
+        let tx_c = tx.clone();
+        spawned += 1;
+        thread::spawn(move || {
+            let addr = SocketAddr::new(ip, 443);
+            let mut samples = Vec::with_capacity(PROBES_PER_HOST);
+            for _ in 0..PROBES_PER_HOST {
+                let start = Instant::now();
+                let res = TcpStream::connect_timeout(&addr, Duration::from_millis(550));
+                let got_reply = match &res {
+                    Ok(_) => true,
+                    Err(e) => e.kind() == std::io::ErrorKind::ConnectionRefused,
+                };
+                if got_reply {
+                    let rtt_ms = start.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
+                    samples.push(rtt_ms);
+                } else if matches!(&res, Err(e) if e.kind() == std::io::ErrorKind::TimedOut) {
+                    break;
                 }
-                best_rtt.map(|rtt_ms| (cand, rtt_ms))
-            }))
-        })
-        .collect();
+            }
+            let _ = tx_c.send((!samples.is_empty()).then_some((cand, samples)));
+        });
+    }
+    drop(tx);
 
-    let mut responsive: Vec<(u32, u32, ProtonServer)> = Vec::new();
-    for handle in handles {
-        if let Ok(Some((mut cand, rtt_ms))) = handle.join() {
-            cand.measured_rtt_ms = Some(rtt_ms);
-            let load_penalty_ms = if cand.load <= 65 {
-                0
-            } else if cand.load <= 85 {
-                ((cand.load - 65) * 2) as u32
-            } else {
-                40 + ((cand.load - 85) * 6) as u32
-            };
-            responsive.push((rtt_ms.saturating_add(load_penalty_ms), rtt_ms, cand));
+    let mut responsive: Vec<(bool, u32, u32, ProtonServer)> = Vec::new();
+    let soft_deadline = Instant::now() + Duration::from_millis(900);
+    let hard_deadline = Instant::now() + Duration::from_millis(1_800);
+    let mut received = 0usize;
+    while received < spawned {
+        let now = Instant::now();
+        let target_deadline = if responsive.len() >= 3 {
+            soft_deadline
+        } else {
+            hard_deadline
+        };
+        if now >= target_deadline {
+            break;
+        }
+        match rx.recv_timeout(target_deadline.saturating_duration_since(now)) {
+            Ok(Some((mut cand, samples))) => {
+                received += 1;
+                let (overloaded, rank_ms, median_rtt) =
+                    score_server_probe(&cand, &samples, PROBES_PER_HOST);
+                cand.measured_rtt_ms = Some(median_rtt);
+                responsive.push((overloaded, rank_ms, median_rtt, cand));
+            }
+            Ok(None) => received += 1,
+            Err(_) => break,
         }
     }
-    responsive.sort_by_key(|(rank_ms, rtt_ms, cand)| (*rank_ms, *rtt_ms, cand.distance_km));
+
+    responsive.sort_by_key(|(overloaded, rank_ms, rtt_ms, cand)| {
+        (
+            *overloaded,
+            *rank_ms,
+            *rtt_ms,
+            cand.load.clamp(0, 100),
+            cand.score_x100,
+            cand.distance_km,
+        )
+    });
     responsive
         .into_iter()
         .next()
-        .map(|(_, _, cand)| cand)
+        .map(|(_, _, _, cand)| cand)
         .or(Some(fallback_first))
 }
 
@@ -791,6 +888,14 @@ pub fn x25519_from_ed25519_seed(seed: &[u8; 32]) -> Zeroizing<[u8; 32]> {
     scalar
 }
 
+fn push_sanitized_line(out: &mut String, s: &str) {
+    for ch in s.chars() {
+        if ch != '\r' && ch != '\n' {
+            out.push(ch);
+        }
+    }
+}
+
 pub fn build_proton_conf(
     server: &ProtonServer,
     private_key_x25519: &[u8; 32],
@@ -799,16 +904,18 @@ pub fn build_proton_conf(
     let mut out = Zeroizing::new(String::with_capacity(384));
     out.push_str("# ShareCordBR - Proton VPN WireGuard\n");
     out.push_str("# Server: ");
-    out.push_str(&server.name);
+    push_sanitized_line(&mut out, &server.name);
     out.push('\n');
-    if !server.city.trim().is_empty() {
+    let city = server.city.trim();
+    if !city.is_empty() {
         out.push_str("# City: ");
-        out.push_str(server.city.trim());
+        push_sanitized_line(&mut out, city);
         out.push('\n');
     }
-    if !server.country.trim().is_empty() {
+    let country = server.country.trim();
+    if !country.is_empty() {
         out.push_str("# Country: ");
-        out.push_str(server.country.trim());
+        push_sanitized_line(&mut out, country);
         out.push('\n');
     }
     out.push_str("[Interface]\n");
@@ -819,14 +926,14 @@ pub fn build_proton_conf(
     out.push_str("DNS = 10.2.0.1\n\n");
     out.push_str("[Peer]\n");
     out.push_str("# ");
-    out.push_str(&server.name);
+    push_sanitized_line(&mut out, &server.name);
     out.push('\n');
     out.push_str("PublicKey = ");
-    out.push_str(&server.public_key);
+    push_sanitized_line(&mut out, &server.public_key);
     out.push('\n');
     out.push_str("AllowedIPs = 0.0.0.0/0, ::/0\n");
     out.push_str("Endpoint = ");
-    out.push_str(&server.entry_ip);
+    push_sanitized_line(&mut out, &server.entry_ip);
     out.push_str(":51820\n");
     out.push_str("PersistentKeepalive = 25\n");
     out
@@ -875,28 +982,103 @@ impl ProtonRequestError {
                 )
         )
     }
+    fn is_transport_error(&self) -> bool {
+        matches!(
+            self,
+            Self::Auth(ProtonAuthError::FallbackSuggested {
+                is_captcha: false,
+                reason,
+            }) if reason.contains("internet")
+                || reason.contains("Tempo esgotado")
+                || reason.contains("conectar ao servidor")
+                || reason.contains("Erro lendo")
+                || reason.contains("Falha lendo")
+        )
+    }
+}
+
+#[derive(Deserialize)]
+struct ProtonCodeProbe {
+    #[serde(rename = "Code", default)]
+    code: i64,
+}
+
+#[cfg(windows)]
+struct WinHttpPool {
+    h_connect: *mut core::ffi::c_void,
+    h_session: *mut core::ffi::c_void,
+}
+
+#[cfg(windows)]
+impl Drop for WinHttpPool {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Networking::WinHttp::WinHttpCloseHandle;
+        unsafe {
+            // Drop h_connect strictly before h_session.
+            if !self.h_connect.is_null() {
+                WinHttpCloseHandle(self.h_connect);
+            }
+            if !self.h_session.is_null() {
+                WinHttpCloseHandle(self.h_session);
+            }
+        }
+    }
 }
 
 struct ProtonClient {
     app_ver: String,
+    #[cfg(windows)]
+    pool: std::cell::RefCell<Option<WinHttpPool>>,
 }
 
 impl ProtonClient {
     fn new(app_ver: impl Into<String>) -> Self {
         Self {
             app_ver: app_ver.into(),
+            #[cfg(windows)]
+            pool: std::cell::RefCell::new(None),
         }
     }
 
-    fn request(
+    fn set_app_ver(&mut self, app_ver: String) {
+        self.app_ver = app_ver;
+        #[cfg(windows)]
+        {
+            *self.pool.borrow_mut() = None;
+        }
+    }
+
+    fn request_typed<T: DeserializeOwned>(
         &self,
         method: &str,
         path: &str,
         body: Option<&Value>,
         session: Option<(&str, &str)>,
         hv_headers: Option<(&str, &str)>,
-    ) -> Result<Value, ProtonRequestError> {
-        http_json_request(&self.app_ver, method, path, body, session, hv_headers)
+    ) -> Result<T, ProtonRequestError> {
+        #[cfg(windows)]
+        {
+            let mut pool_ref = self.pool.borrow_mut();
+            http_json_request_pooled(
+                &mut pool_ref,
+                &self.app_ver,
+                method,
+                path,
+                body,
+                session,
+                hv_headers,
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (method, path, body, session, hv_headers);
+            Err(ProtonRequestError::Auth(
+                ProtonAuthError::FallbackSuggested {
+                    is_captcha: false,
+                    reason: "Cliente Proton nativo disponível apenas no Windows.".into(),
+                },
+            ))
+        }
     }
 }
 
@@ -969,14 +1151,18 @@ impl SessionLogoutGuard {
 impl Drop for SessionLogoutGuard {
     fn drop(&mut self) {
         if self.active && !self.uid.is_empty() && !self.access_token.is_empty() {
-            let _ = http_json_request(
-                &self.app_ver,
-                "DELETE",
-                "/auth/v4",
-                None,
-                Some(self.session()),
-                None,
-            );
+            let app_ver = self.app_ver.clone();
+            let uid = self.uid.as_str().to_owned();
+            let token = self.access_token.as_str().to_owned();
+            let _ = thread::Builder::new()
+                .name("proton-logout".into())
+                .spawn(move || {
+                    let mut uid_z = Zeroizing::new(uid);
+                    let mut tok_z = Zeroizing::new(token);
+                    let _ = http_json_logout(&app_ver, &uid_z, &tok_z);
+                    uid_z.zeroize();
+                    tok_z.zeroize();
+                });
         }
     }
 }
@@ -1085,12 +1271,12 @@ fn save_proton_session_dpapi(data_dir: &Path, session: &StoredProtonSession) -> 
     );
     let encrypted = dpapi_protect(&plain)?;
     let path = proton_session_path(data_dir);
-    let tmp = data_dir.join("proton-session.dpapi.tmp");
+    let tmp = unique_temp_path(&path);
     fs::write(&tmp, &encrypted).map_err(|e| format!("Falha ao gravar sessão DPAPI: {e}"))?;
-    if path.exists() {
-        let _ = fs::remove_file(&path);
+    if let Err(e) = atomic_replace_file(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Falha ao salvar sessão DPAPI: {e}"));
     }
-    fs::rename(&tmp, &path).map_err(|e| format!("Falha ao salvar sessão DPAPI: {e}"))?;
     Ok(())
 }
 
@@ -1123,10 +1309,12 @@ fn load_proton_session_dpapi(_data_dir: &Path) -> Option<StoredProtonSession> {
 }
 
 pub fn load_saved_proton_session_summary(data_dir: &Path) -> Option<SavedProtonSessionSummary> {
-    let s = load_proton_session_dpapi(data_dir)?;
+    let mut s = load_proton_session_dpapi(data_dir)?;
+    let saved_unix_secs = s.saved_unix_secs;
+    let account_label = std::mem::take(&mut s.account_label);
     Some(SavedProtonSessionSummary {
-        account_label: s.account_label.clone(),
-        saved_unix_secs: s.saved_unix_secs,
+        account_label,
+        saved_unix_secs,
     })
 }
 
@@ -1211,7 +1399,7 @@ pub fn login_and_generate_profile_with_options(
         };
         let client = ProtonClient::new(&ps.app_ver);
         let mut guard = SessionLogoutGuard::from_pending(ps);
-        if let Err(err) = client.request(
+        if let Err(err) = client.request_typed::<serde::de::IgnoredAny>(
             "GET",
             "/vpn/v2",
             None,
@@ -1220,7 +1408,7 @@ pub fn login_and_generate_profile_with_options(
         ) {
             return Err(attach_post_auth_pending(err, &mut guard).into_auth_error());
         }
-        return finish_authenticated_profile(&client, &mut guard, data_dir)
+        return finish_authenticated_profile(&client, &mut guard, data_dir, true)
             .map_err(|err| attach_post_auth_pending(err, &mut guard).into_auth_error());
     }
 
@@ -1301,19 +1489,14 @@ fn refresh_oauth_session(
         "GrantType": "refresh_token",
         "RedirectURI": "https://protonvpn.com"
     });
-    match client.request(
+    match client.request_typed::<RefreshSessionResponse>(
         "POST",
         "/auth/v4/refresh",
         Some(&body),
         Some((uid, access_token)),
         None,
     ) {
-        Ok(val) => {
-            let resp: RefreshSessionResponse =
-                serde_json::from_value(val).map_err(|_| ProtonAuthError::FallbackSuggested {
-                    is_captcha: false,
-                    reason: "Resposta inesperada do Proton ao renovar sessão.".into(),
-                })?;
+        Ok(resp) => {
             if resp.access_token.is_empty() || resp.refresh_token.is_empty() {
                 clear_saved_proton_session(data_dir);
                 return Err(ProtonAuthError::SessionExpired(
@@ -1352,9 +1535,9 @@ fn try_finish_with_saved_session(
     let mut app_ver = stored.app_ver.clone();
     let mut tried_refresh = false;
     let mut tried_version_upgrade = false;
+    let mut client = ProtonClient::new(&app_ver);
 
     loop {
-        let client = ProtonClient::new(&app_ver);
         let mut guard = SessionLogoutGuard::new(
             &client.app_ver,
             stored.uid.clone(),
@@ -1368,7 +1551,7 @@ fn try_finish_with_saved_session(
         // Never revoke the saved OAuth session if an early step fails.
         guard.disarm();
 
-        match finish_authenticated_profile(&client, &mut guard, data_dir) {
+        match finish_authenticated_profile(&client, &mut guard, data_dir, false) {
             Ok(profile) => return Ok(profile),
             Err(ProtonRequestError::Unauthorized(_)) if !tried_refresh => {
                 tried_refresh = true;
@@ -1395,6 +1578,7 @@ fn try_finish_with_saved_session(
                     app_ver = latest_ver;
                     stored.app_ver = app_ver.clone();
                     let _ = save_proton_session_dpapi(data_dir, &stored);
+                    client.set_app_ver(app_ver.clone());
                     continue;
                 }
                 return Err(auth_err);
@@ -1441,29 +1625,29 @@ fn login_and_generate_profile_with_version(
     let client = ProtonClient::new(app_ver);
 
     let mut unauth_guard =
-        match client.request("POST", "/auth/v4/sessions", Some(&json!({})), None, None) {
-            Ok(val) => serde_json::from_value::<UnauthSessionResponse>(val)
-                .ok()
-                .filter(|s| !s.uid.is_empty() && !s.access_token.is_empty())
-                .map(|s| SessionLogoutGuard::new(&client.app_ver, s.uid, s.access_token)),
+        match client.request_typed::<UnauthSessionResponse>(
+            "POST",
+            "/auth/v4/sessions",
+            Some(&json!({})),
+            None,
+            None,
+        ) {
+            Ok(s) if !s.uid.is_empty() && !s.access_token.is_empty() => Some(
+                SessionLogoutGuard::new(&client.app_ver, s.uid, s.access_token),
+            ),
+            Ok(_) => None,
             Err(err) if err.is_captcha_or_retired() => return Err(err),
             Err(_) => None,
         };
 
     let unauth_session = unauth_guard.as_ref().map(SessionLogoutGuard::session);
-    let info_val = client.request(
+    let info: AuthInfoResponse = client.request_typed(
         "POST",
         "/auth/v4/info",
         Some(&json!({ "Username": user, "Intent": "Proton" })),
         unauth_session,
         pre_auth_hv,
     )?;
-    let info: AuthInfoResponse = serde_json::from_value(info_val).map_err(|_| {
-        ProtonRequestError::Auth(ProtonAuthError::FallbackSuggested {
-            is_captcha: false,
-            reason: "Resposta inesperada do Proton em /auth/v4/info.".into(),
-        })
-    })?;
 
     if info.salt.trim().is_empty() {
         return Err(ProtonRequestError::Auth(
@@ -1508,19 +1692,13 @@ fn login_and_generate_profile_with_version(
         "SRPSession": info.srp_session,
     });
 
-    let session_val = client.request(
+    let session: AuthSessionResponse = client.request_typed(
         "POST",
         "/auth/v4",
         Some(&auth_body),
         unauth_session,
         pre_auth_hv,
     )?;
-    let session: AuthSessionResponse = serde_json::from_value(session_val).map_err(|_| {
-        ProtonRequestError::Auth(ProtonAuthError::FallbackSuggested {
-            is_captcha: false,
-            reason: "Resposta inesperada do Proton ao autenticar.".into(),
-        })
-    })?;
 
     if !proofs_b64.compare_server_proof(&session.server_proof) {
         return Err(ProtonRequestError::Auth(
@@ -1550,7 +1728,7 @@ fn login_and_generate_profile_with_version(
         let Some(code) = normalized_2fa else {
             return Err(ProtonRequestError::Auth(ProtonAuthError::TwoFactorRequired));
         };
-        let upgrade_val = match client.request(
+        let upgraded: TwoFaUpgradeResponse = match client.request_typed(
             "POST",
             "/auth/v4/2fa",
             Some(&json!({ "TwoFactorCode": code })),
@@ -1567,8 +1745,7 @@ fn login_and_generate_profile_with_version(
             }
             Err(e) => return Err(e),
         };
-        if let Ok(upgraded) = serde_json::from_value::<TwoFaUpgradeResponse>(upgrade_val)
-            && (!upgraded.scope.trim().is_empty() || !upgraded.scopes.is_empty())
+        if (!upgraded.scope.trim().is_empty() || !upgraded.scopes.is_empty())
             && !upgraded.has_scope("vpn")
         {
             return Err(ProtonRequestError::Auth(
@@ -1580,7 +1757,7 @@ fn login_and_generate_profile_with_version(
         }
     }
 
-    finish_authenticated_profile(&client, &mut guard, data_dir)
+    finish_authenticated_profile(&client, &mut guard, data_dir, true)
         .map_err(|err| attach_post_auth_pending(err, &mut guard))
 }
 
@@ -1588,20 +1765,15 @@ fn finish_authenticated_profile(
     client: &ProtonClient,
     guard: &mut SessionLogoutGuard,
     data_dir: &Path,
+    persist_session: bool,
 ) -> Result<ProtonGeneratedProfile, ProtonRequestError> {
-    let logicals_val = client.request(
+    let logicals_resp: LogicalsResponse = client.request_typed(
         "GET",
         "/vpn/v1/logicals?SecureCoreFilter=all&WithState=true",
         None,
         Some(guard.session()),
         None,
     )?;
-    let logicals_resp: LogicalsResponse = serde_json::from_value(logicals_val).map_err(|_| {
-        ProtonRequestError::Auth(ProtonAuthError::FallbackSuggested {
-            is_captcha: false,
-            reason: "Não foi possível ler a lista de servidores do Proton.".into(),
-        })
-    })?;
 
     let free_list = select_free_servers(&logicals_resp.logical_servers);
     let Some(best_server) = pick_best_server_for_brazil(free_list) else {
@@ -1635,14 +1807,14 @@ fn finish_authenticated_profile(
             "platform": "Windows"
         }
     });
-    if let Err(err1) = client.request(
+    if let Err(err1) = client.request_typed::<serde::de::IgnoredAny>(
         "POST",
         "/vpn/v1/certificate",
         Some(&cert_try1),
         Some(guard.session()),
         None,
     ) {
-        if err1.is_captcha_or_retired() {
+        if err1.is_captcha_or_retired() || err1.is_transport_error() {
             return Err(err1);
         }
         let cert_try2 = json!({
@@ -1651,14 +1823,14 @@ fn finish_authenticated_profile(
             "Mode": "persistent",
             "DeviceName": "ShareCordBR"
         });
-        if let Err(err2) = client.request(
+        if let Err(err2) = client.request_typed::<serde::de::IgnoredAny>(
             "POST",
             "/vpn/v1/certificate",
             Some(&cert_try2),
             Some(guard.session()),
             None,
         ) {
-            if err2.is_captcha_or_retired() {
+            if err2.is_captcha_or_retired() || err2.is_transport_error() {
                 return Err(err2);
             }
             let cert_try3 = json!({
@@ -1669,7 +1841,7 @@ fn finish_authenticated_profile(
                 "Duration": format!("{PROTON_SESSION_CERT_MINUTES} min"),
                 "Features": []
             });
-            client.request(
+            client.request_typed::<serde::de::IgnoredAny>(
                 "POST",
                 "/vpn/v1/certificate",
                 Some(&cert_try3),
@@ -1698,26 +1870,26 @@ fn finish_authenticated_profile(
     })?;
     let filename = format!("proton-{}.conf", sanitize_profile_slug(&best_server.name));
     let dest = profiles_dir.join(filename);
-    let tmp = profiles_dir.join("proton-new.conf.tmp");
+    let tmp = unique_temp_path(&dest);
     fs::write(&tmp, conf_text.as_bytes()).map_err(|e| {
         ProtonRequestError::Auth(ProtonAuthError::FallbackSuggested {
             is_captcha: false,
             reason: format!("Falha ao gravar arquivo de perfil: {e}"),
         })
     })?;
-    if dest.exists() {
-        let _ = fs::remove_file(&dest);
+    if let Err(e) = atomic_replace_file(&tmp, &dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(ProtonRequestError::Auth(
+            ProtonAuthError::FallbackSuggested {
+                is_captcha: false,
+                reason: format!("Falha ao salvar perfil Proton: {e}"),
+            },
+        ));
     }
-    fs::rename(&tmp, &dest).map_err(|e| {
-        ProtonRequestError::Auth(ProtonAuthError::FallbackSuggested {
-            is_captcha: false,
-            reason: format!("Falha ao salvar perfil Proton: {e}"),
-        })
-    })?;
 
     let mut session_saved = false;
     let mut account_label = None;
-    if guard.remember_session && !guard.refresh_token.is_empty() {
+    if persist_session && guard.remember_session && !guard.refresh_token.is_empty() {
         let stored = StoredProtonSession {
             app_ver: client.app_ver.clone(),
             uid: guard.uid.as_str().to_owned(),
@@ -1731,6 +1903,9 @@ fn finish_authenticated_profile(
             session_saved = true;
             account_label = Some(guard.account_label.clone());
         }
+    } else if !persist_session && !guard.account_label.is_empty() {
+        session_saved = true;
+        account_label = Some(guard.account_label.clone());
     }
 
     Ok(ProtonGeneratedProfile {
@@ -1794,37 +1969,55 @@ pub fn cleanup_captcha_profile(data_dir: &Path) {
 }
 
 #[cfg(windows)]
-pub(crate) fn winhttp_request(
+pub(crate) struct HttpTimeouts {
+    pub resolve_ms: i32,
+    pub connect_ms: i32,
+    pub send_ms: i32,
+    pub receive_ms: i32,
+}
+
+#[cfg(windows)]
+const PROTON_TIMEOUTS: HttpTimeouts = HttpTimeouts {
+    resolve_ms: 6_000,
+    connect_ms: 6_000,
+    send_ms: 10_000,
+    receive_ms: 15_000,
+};
+
+#[cfg(windows)]
+pub(crate) const FAST_HTTP_TIMEOUTS: HttpTimeouts = HttpTimeouts {
+    resolve_ms: 4_000,
+    connect_ms: 4_000,
+    send_ms: 5_000,
+    receive_ms: 6_000,
+};
+
+#[cfg(windows)]
+pub(crate) struct HttpResponse {
+    pub status: u32,
+    pub body: Vec<u8>,
+    pub etag: Option<String>,
+}
+
+#[cfg(windows)]
+fn to_wide_z(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(windows)]
+fn open_winhttp_pool(
     host: &str,
     user_agent: &str,
-    method: &str,
-    path: &str,
-    headers: &str,
-    body: Option<&[u8]>,
-) -> Result<(u32, Vec<u8>), String> {
+    timeouts: &HttpTimeouts,
+) -> Result<WinHttpPool, String> {
     use windows_sys::Win32::Networking::WinHttp::{
-        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER,
-        WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen,
-        WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData,
-        WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_DECOMPRESSION_FLAG_DEFLATE,
+        WINHTTP_DECOMPRESSION_FLAG_GZIP, WINHTTP_OPTION_DECOMPRESSION,
+        WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, WINHTTP_PROTOCOL_FLAG_HTTP2, WinHttpCloseHandle,
+        WinHttpConnect, WinHttpOpen, WinHttpSetOption, WinHttpSetTimeouts,
     };
 
-    struct HandleGuard(*mut core::ffi::c_void);
-    impl Drop for HandleGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe {
-                    WinHttpCloseHandle(self.0);
-                }
-            }
-        }
-    }
-
-    fn to_wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-
-    let ua_w = to_wide(user_agent);
+    let ua_w = to_wide_z(user_agent);
     let h_session = unsafe {
         WinHttpOpen(
             ua_w.as_ptr(),
@@ -1837,20 +2030,74 @@ pub(crate) fn winhttp_request(
     if h_session.is_null() {
         return Err("Não foi possível inicializar a conexão HTTPS.".into());
     }
-    let _g_session = HandleGuard(h_session);
     unsafe {
-        WinHttpSetTimeouts(h_session, 10_000, 10_000, 15_000, 20_000);
+        WinHttpSetTimeouts(
+            h_session,
+            timeouts.resolve_ms,
+            timeouts.connect_ms,
+            timeouts.send_ms,
+            timeouts.receive_ms,
+        );
+        let decomp_flags: u32 =
+            WINHTTP_DECOMPRESSION_FLAG_GZIP | WINHTTP_DECOMPRESSION_FLAG_DEFLATE;
+        let _ = WinHttpSetOption(
+            h_session,
+            WINHTTP_OPTION_DECOMPRESSION,
+            (&raw const decomp_flags).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        let http2_flags: u32 = WINHTTP_PROTOCOL_FLAG_HTTP2;
+        let _ = WinHttpSetOption(
+            h_session,
+            WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL,
+            (&raw const http2_flags).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
     }
 
-    let host_w = to_wide(host);
+    let host_w = to_wide_z(host);
     let h_connect = unsafe { WinHttpConnect(h_session, host_w.as_ptr(), 443, 0) };
     if h_connect.is_null() {
+        unsafe {
+            WinHttpCloseHandle(h_session);
+        }
         return Err("Não foi possível conectar ao servidor remoto.".into());
     }
-    let _g_connect = HandleGuard(h_connect);
+    Ok(WinHttpPool {
+        h_connect,
+        h_session,
+    })
+}
 
-    let method_w = to_wide(method);
-    let path_w = to_wide(path);
+#[cfg(windows)]
+fn send_on_connection(
+    h_connect: *mut core::ffi::c_void,
+    method: &str,
+    path: &str,
+    headers: &str,
+    body: Option<&[u8]>,
+    max_resp_bytes: usize,
+    read_etag: bool,
+) -> Result<HttpResponse, String> {
+    use windows_sys::Win32::Networking::WinHttp::{
+        WINHTTP_FLAG_SECURE, WINHTTP_QUERY_CUSTOM, WINHTTP_QUERY_FLAG_NUMBER,
+        WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpOpenRequest, WinHttpQueryHeaders,
+        WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
+    };
+
+    struct ReqGuard(*mut core::ffi::c_void);
+    impl Drop for ReqGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    WinHttpCloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    let method_w = to_wide_z(method);
+    let path_w = to_wide_z(path);
     let h_req = unsafe {
         WinHttpOpenRequest(
             h_connect,
@@ -1865,9 +2112,9 @@ pub(crate) fn winhttp_request(
     if h_req.is_null() {
         return Err("Falha ao abrir requisição HTTPS.".into());
     }
-    let _g_req = HandleGuard(h_req);
+    let _g_req = ReqGuard(h_req);
 
-    let headers_w = to_wide(headers);
+    let headers_w = to_wide_z(headers);
     let (body_ptr, body_len) = match body {
         Some(bytes) if !bytes.is_empty() => (bytes.as_ptr().cast(), bytes.len() as u32),
         _ => (std::ptr::null(), 0u32),
@@ -1906,55 +2153,107 @@ pub(crate) fn winhttp_request(
         );
     }
 
-    const MAX_RESP_BYTES: usize = 8 * 1024 * 1024;
+    let etag = if read_etag {
+        let name_w = to_wide_z("ETag");
+        let mut buf = [0u16; 256];
+        let mut byte_len = (buf.len() * 2) as u32;
+        let mut idx: u32 = 0;
+        let ok = unsafe {
+            WinHttpQueryHeaders(
+                h_req,
+                WINHTTP_QUERY_CUSTOM,
+                name_w.as_ptr(),
+                buf.as_mut_ptr().cast(),
+                &mut byte_len,
+                &mut idx,
+            )
+        };
+        if ok != 0 && byte_len > 0 {
+            let u16_len = (byte_len as usize / 2).min(buf.len());
+            let s = String::from_utf16_lossy(&buf[..u16_len]).trim().to_owned();
+            (!s.is_empty()).then_some(s)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let mut raw_resp = Vec::new();
+    let mut scratch = vec![0u8; 64 * 1024];
     loop {
-        let mut avail: u32 = 0;
-        if unsafe { WinHttpQueryDataAvailable(h_req, &mut avail) } == 0 {
-            return Err("Erro lendo resposta HTTP.".into());
-        }
-        if avail == 0 {
-            break;
-        }
-        let to_read = (avail as usize).min(MAX_RESP_BYTES.saturating_sub(raw_resp.len()));
-        if to_read == 0 {
-            return Err("Resposta HTTP excedeu o limite permitido.".into());
-        }
-        let start = raw_resp.len();
-        raw_resp.resize(start + to_read, 0);
         let mut read_bytes: u32 = 0;
-        if unsafe {
+        let ok = unsafe {
             WinHttpReadData(
                 h_req,
-                raw_resp[start..].as_mut_ptr().cast(),
-                to_read as u32,
+                scratch.as_mut_ptr().cast(),
+                scratch.len() as u32,
                 &mut read_bytes,
             )
-        } == 0
-        {
+        };
+        if ok == 0 {
             return Err("Falha lendo dados HTTP.".into());
         }
-        raw_resp.truncate(start + read_bytes as usize);
+        if read_bytes == 0 {
+            break;
+        }
+        let n = read_bytes as usize;
+        if raw_resp.len().saturating_add(n) > max_resp_bytes {
+            return Err("Resposta HTTP excedeu o limite permitido.".into());
+        }
+        raw_resp.extend_from_slice(&scratch[..n]);
     }
 
-    Ok((status_code, raw_resp))
+    Ok(HttpResponse {
+        status: status_code,
+        body: raw_resp,
+        etag,
+    })
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn winhttp_request_with_options(
+    host: &str,
+    user_agent: &str,
+    method: &str,
+    path: &str,
+    headers: &str,
+    body: Option<&[u8]>,
+    timeouts: &HttpTimeouts,
+    max_resp_bytes: usize,
+    read_etag: bool,
+) -> Result<HttpResponse, String> {
+    let pool = open_winhttp_pool(host, user_agent, timeouts)?;
+    send_on_connection(
+        pool.h_connect,
+        method,
+        path,
+        headers,
+        body,
+        max_resp_bytes,
+        read_etag,
+    )
 }
 
 #[cfg(windows)]
 fn fetch_latest_win_app_version() -> Option<String> {
-    let (status, body) = winhttp_request(
+    let resp = winhttp_request_with_options(
         GITHUB_API_HOST,
         GITHUB_USER_AGENT,
         "GET",
         GITHUB_LATEST_WIN_APP_PATH,
         "Accept: application/vnd.github+json\r\n",
         None,
+        &FAST_HTTP_TIMEOUTS,
+        256 * 1024,
+        false,
     )
     .ok()?;
-    if status >= 400 {
+    if resp.status >= 400 {
         return None;
     }
-    parse_latest_win_app_version(&body)
+    parse_latest_win_app_version(&resp.body)
 }
 
 #[cfg(not(windows))]
@@ -1963,14 +2262,47 @@ fn fetch_latest_win_app_version() -> Option<String> {
 }
 
 #[cfg(windows)]
-fn http_json_request(
+fn http_json_logout(app_ver: &str, uid: &str, token: &str) -> Result<(), String> {
+    let (x_pm_appversion, user_agent) = format_app_headers(app_ver);
+    let mut headers = format!(
+        "Accept: application/json\r\nx-pm-appversion: {x_pm_appversion}\r\nx-pm-apiversion: {PROTON_API_VERSION}\r\nx-pm-locale: {PROTON_LOCALE}\r\nAuthorization: Bearer {token}\r\nx-pm-uid: {uid}\r\n"
+    );
+    let short_timeouts = HttpTimeouts {
+        resolve_ms: 2_500,
+        connect_ms: 2_500,
+        send_ms: 3_000,
+        receive_ms: 3_000,
+    };
+    let res = winhttp_request_with_options(
+        PROTON_API_HOST,
+        &user_agent,
+        "DELETE",
+        "/auth/v4",
+        &headers,
+        None,
+        &short_timeouts,
+        64 * 1024,
+        false,
+    );
+    headers.zeroize();
+    res.map(|_| ())
+}
+
+#[cfg(not(windows))]
+fn http_json_logout(_app_ver: &str, _uid: &str, _token: &str) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(windows)]
+fn http_json_request_pooled<T: DeserializeOwned>(
+    pool_slot: &mut Option<WinHttpPool>,
     app_ver: &str,
     method: &str,
     path: &str,
     body: Option<&Value>,
     session: Option<(&str, &str)>,
     hv_headers: Option<(&str, &str)>,
-) -> Result<Value, ProtonRequestError> {
+) -> Result<T, ProtonRequestError> {
     let net_err = |detail: String| {
         ProtonRequestError::Auth(ProtonAuthError::FallbackSuggested {
             is_captcha: false,
@@ -2007,35 +2339,60 @@ fn http_json_request(
         ),
         None => Zeroizing::new(Vec::new()),
     };
-
     let payload_slice = if payload.is_empty() {
         None
     } else {
         Some(payload.as_slice())
     };
-    let req_res = winhttp_request(
-        PROTON_API_HOST,
-        &user_agent,
-        method,
-        path,
-        &headers,
-        payload_slice,
-    );
+
+    const MAX_RESP_BYTES: usize = 8 * 1024 * 1024;
+    let mut req_res: Result<HttpResponse, String> = Err(String::new());
+    for attempt in 0..2 {
+        if pool_slot.is_none() {
+            match open_winhttp_pool(PROTON_API_HOST, &user_agent, &PROTON_TIMEOUTS) {
+                Ok(p) => *pool_slot = Some(p),
+                Err(e) => {
+                    req_res = Err(e);
+                    break;
+                }
+            }
+        }
+        let h_connect = pool_slot.as_ref().unwrap().h_connect;
+        req_res = send_on_connection(
+            h_connect,
+            method,
+            path,
+            &headers,
+            payload_slice,
+            MAX_RESP_BYTES,
+            false,
+        );
+        if req_res.is_ok() || attempt == 1 {
+            break;
+        }
+        // Retry once with a fresh connection in case a pooled keep-alive socket closed.
+        *pool_slot = None;
+    }
     headers.zeroize();
 
-    let (status_code, raw_resp) = req_res.map_err(net_err)?;
+    let resp = req_res.map_err(net_err)?;
+    let status_code = resp.status;
+    let raw_resp = Zeroizing::new(resp.body);
 
-    let value: Value = serde_json::from_slice(&raw_resp).map_err(|_| {
+    // Zero-DOM code probe first; only build Value envelope when Code indicates an error.
+    let probe = serde_json::from_slice::<ProtonCodeProbe>(&raw_resp).map_err(|_| {
         net_err(format!(
             "Resposta inesperada do Proton (HTTP {status_code}). Tente baixar o .conf pelo navegador."
         ))
     })?;
 
-    if let Ok(env) = serde_json::from_value::<ProtonStatusEnvelope>(value.clone())
-        && env.code != 0
-        && env.code != PROTON_CODE_OK
-        && env.code != PROTON_CODE_MULTI
-    {
+    if probe.code != 0 && probe.code != PROTON_CODE_OK && probe.code != PROTON_CODE_MULTI {
+        let env: ProtonStatusEnvelope =
+            serde_json::from_slice(&raw_resp).map_err(|_| {
+                net_err(format!(
+                    "Resposta inesperada do Proton (HTTP {status_code}). Tente baixar o .conf pelo navegador."
+                ))
+            })?;
         if env.code == PROTON_CODE_CAPTCHA {
             if let Some(verification) =
                 parse_human_verification(&env.details, ProtonHvStage::PreAuth)
@@ -2090,24 +2447,11 @@ fn http_json_request(
         return Err(err);
     }
 
-    Ok(value)
-}
-
-#[cfg(not(windows))]
-fn http_json_request(
-    _app_ver: &str,
-    _method: &str,
-    _path: &str,
-    _body: Option<&Value>,
-    _session: Option<(&str, &str)>,
-    _hv_headers: Option<(&str, &str)>,
-) -> Result<Value, ProtonRequestError> {
-    Err(ProtonRequestError::Auth(
-        ProtonAuthError::FallbackSuggested {
-            is_captcha: false,
-            reason: "Cliente Proton nativo disponível apenas no Windows.".into(),
-        },
-    ))
+    serde_json::from_slice::<T>(&raw_resp).map_err(|_| {
+        net_err(format!(
+            "Resposta inesperada do Proton (HTTP {status_code}). Tente baixar o .conf pelo navegador."
+        ))
+    })
 }
 
 #[cfg(test)]
@@ -2589,25 +2933,73 @@ mod tests {
         let parsed = parse_wireguard_conf(&conf).expect("conf parses cleanly");
         let sum = parsed.summary("proton-us-free-42.conf");
         assert_eq!(sum.location_label().as_deref(), Some("Miami, EUA"));
-        assert_eq!(sum.server_name.as_deref(), Some("US-FREE#42"));
-        assert_eq!(sum.display_server_label(), "Miami, EUA • US-FREE#42");
+    }
+
+    #[test]
+    fn score_server_probe_penalizes_jitter_loss_and_congestion() {
+        let mk = |load: i32| ProtonServer {
+            name: "US-FREE#1".into(),
+            country: "US".into(),
+            city: "Miami".into(),
+            score_x100: 100,
+            load,
+            distance_km: 6500,
+            measured_rtt_ms: None,
+            entry_ip: "185.159.157.2".into(),
+            public_key: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBAAE=".into(),
+        };
+        let stable_low = score_server_probe(&mk(35), &[100, 102, 101], 3);
+        let jittery_lossy = score_server_probe(&mk(35), &[90, 350], 3);
+        let congested = score_server_probe(&mk(92), &[80, 81, 82], 3);
+        assert!(stable_low < jittery_lossy);
+        assert!(!stable_low.0 && congested.0);
+        assert!(stable_low.1 < congested.1);
+    }
+
+    #[test]
+    fn select_free_servers_skips_invalid_entry_ip() {
+        let logical = ProtonLogicalServer {
+            name: "US-BAD#1".into(),
+            exit_country: "US".into(),
+            city: "Miami".into(),
+            tier: 0,
+            features: 0,
+            score: 1.0,
+            load: 10,
+            status: 1,
+            servers: vec![ProtonPhysicalServer {
+                entry_ip: "not-an-ip".into(),
+                status: 1,
+                x25519_public_key: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBAAE=".into(),
+                entry_per_protocol: None,
+            }],
+            ..Default::default()
+        };
+        assert!(select_free_servers(&[logical]).is_empty());
+    }
+
+    #[test]
+    fn proton_code_probe_reads_code_without_dom() {
+        let ok: ProtonCodeProbe =
+            serde_json::from_slice(br#"{"Code":1000,"LogicalServers":[]}"#).unwrap();
+        assert_eq!(ok.code, PROTON_CODE_OK);
+        let missing: ProtonCodeProbe = serde_json::from_slice(br#"{"Other":1}"#).unwrap();
+        assert_eq!(missing.code, 0);
     }
 
     #[test]
     #[ignore = "hits live Proton VPN API without credentials"]
     fn live_proton_auth_v4_info_and_srp_modulus_verify() {
         let client = ProtonClient::new(DEFAULT_PROTON_APP_VER);
-        let unauth_val = client
-            .request("POST", "/auth/v4/sessions", Some(&json!({})), None, None)
+        let unauth: UnauthSessionResponse = client
+            .request_typed("POST", "/auth/v4/sessions", Some(&json!({})), None, None)
             .map_err(ProtonRequestError::into_auth_error)
             .expect("POST /auth/v4/sessions must succeed");
-        let unauth: UnauthSessionResponse =
-            serde_json::from_value(unauth_val).expect("parse UnauthSessionResponse");
         let guard = SessionLogoutGuard::new(&client.app_ver, unauth.uid, unauth.access_token);
 
         let probe_user = "nonexistent_probe_test_12345@example.com";
-        let info_val = client
-            .request(
+        let info: AuthInfoResponse = client
+            .request_typed(
                 "POST",
                 "/auth/v4/info",
                 Some(&json!({ "Username": probe_user, "Intent": "Proton" })),
@@ -2616,8 +3008,6 @@ mod tests {
             )
             .map_err(ProtonRequestError::into_auth_error)
             .expect("POST /auth/v4/info must succeed with Code=1000");
-        let info: AuthInfoResponse =
-            serde_json::from_value(info_val).expect("parse AuthInfoResponse");
         assert!(!info.salt.is_empty(), "probe Salt expected non-empty");
         let hash_version = SrpHashVersion::try_from(info.version).expect("supported SRP version");
 

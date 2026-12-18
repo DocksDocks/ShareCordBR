@@ -15,8 +15,6 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  CARGO_PROFILE_DEV_DEBUG: "0"
-  CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
   test:
@@ -25,6 +23,9 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - name: Check out tagged source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -42,10 +43,10 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Restore sing-box runtime cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: vendor/sing-box
-          key: singbox-deflate-v1-${{ hashFiles('vendor/singbox-manifest.json') }}
+          key: singbox-deflate-v2-${{ hashFiles('vendor/singbox-manifest.json') }}
 
       - name: Verify or download sing-box runtime
         shell: pwsh
@@ -56,7 +57,9 @@ jobs:
       - name: Restore Rust dev cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: win-dev-v2
+          shared-key: win-dev-v3
+          key: rust-1.99.1-${{ hashFiles('Cargo.toml', 'rust-toolchain.toml', '.cargo/config.toml') }}
+          add-rust-environment-hash-key: false
           cache-all-crates: true
           save-if: false
 
@@ -81,10 +84,10 @@ jobs:
     permissions:
       contents: read
     outputs:
-      release-tag: ${{ steps.build.outputs.release_tag }}
-      release-title: ${{ steps.build.outputs.release_title }}
-      source-commit: ${{ steps.build.outputs.source_commit }}
-      tag-object: ${{ steps.build.outputs.tag_object }}
+      release-tag: ${{ steps.validate.outputs.release_tag }}
+      release-title: ${{ steps.validate.outputs.release_title }}
+      source-commit: ${{ steps.validate.outputs.source_commit }}
+      tag-object: ${{ steps.validate.outputs.tag_object }}
       asset-name: ${{ steps.build.outputs.asset_name }}
       asset-hash: ${{ steps.build.outputs.asset_hash }}
       asset-size: ${{ steps.build.outputs.asset_size }}
@@ -95,26 +98,8 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Install Rust toolchain (1.99.1)
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
-        with:
-          toolchain: 1.99.1
-
-      - name: Restore sing-box runtime cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: vendor/sing-box
-          key: singbox-deflate-v1-${{ hashFiles('vendor/singbox-manifest.json') }}
-
-      - name: Restore Rust release cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: win-release-v2
-          cache-all-crates: true
-          save-if: false
-
-      - name: Validate tag and build standalone executable
-        id: build
+      - name: Validate release tag
+        id: validate
         shell: pwsh
         env:
           RELEASE_TAG: ${{ github.ref_name }}
@@ -137,21 +122,49 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             throw "Release commit must be reachable from origin/main."
           }
+          $sourceCommit = (git rev-parse HEAD).Trim()
+          $tagObject = (git rev-parse "refs/tags/$env:RELEASE_TAG").Trim()
+          @(
+            "release_tag=$env:RELEASE_TAG",
+            "release_title=$releaseTitle",
+            "source_commit=$sourceCommit",
+            "tag_object=$tagObject"
+          ) | Add-Content -LiteralPath $env:GITHUB_OUTPUT -Encoding utf8
+
+      - name: Install Rust toolchain (1.99.1)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: 1.99.1
+
+      - name: Restore sing-box runtime cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: vendor/sing-box
+          key: singbox-deflate-v2-${{ hashFiles('vendor/singbox-manifest.json') }}
+
+      - name: Restore Rust release cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: win-release-v3
+          key: rust-1.99.1-${{ hashFiles('Cargo.toml', 'rust-toolchain.toml', '.cargo/config.toml') }}
+          add-rust-environment-hash-key: false
+          cache-all-crates: true
+          save-if: false
+
+      - name: Build standalone executable
+        id: build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
           & .\scripts\build-release.ps1 -SkipTests
           if ($LASTEXITCODE -ne 0) {
             throw "Release build failed with exit code $LASTEXITCODE."
           }
           $assetName = "ShareCordBR.exe"
           $assetPath = Join-Path "release" $assetName
-          $sourceCommit = (git rev-parse HEAD).Trim()
-          $tagObject = (git rev-parse "refs/tags/$env:RELEASE_TAG").Trim()
           $assetHash = (Get-FileHash -LiteralPath $assetPath -Algorithm SHA256).Hash
           $assetSize = (Get-Item -LiteralPath $assetPath).Length
           @(
-            "release_tag=$env:RELEASE_TAG",
-            "release_title=$releaseTitle",
-            "source_commit=$sourceCommit",
-            "tag_object=$tagObject",
             "asset_name=$assetName",
             "asset_hash=$assetHash",
             "asset_size=$assetSize"

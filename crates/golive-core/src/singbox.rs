@@ -27,24 +27,63 @@ pub struct SingBoxManifest {
     pub files: HashMap<String, ManifestFile>,
 }
 
-pub fn verify_singbox_binary(exe_path: &Path, manifest_path: &Path) -> Result<(), String> {
-    if !exe_path.is_file() {
-        return Err(format!(
-            "Binario sing-box nao encontrado em {}. Execute scripts/prepare-singbox.ps1.",
-            exe_path.display()
-        ));
-    }
-    let manifest_raw = fs::read_to_string(manifest_path)
-        .map_err(|e| format!("Falha ao ler manifesto singbox: {e}"))?;
-    let manifest: SingBoxManifest = serde_json::from_str(&manifest_raw)
+pub fn verify_manifest_bytes_and_hash_bytes(
+    manifest_bytes: &[u8],
+    actual_size: u64,
+    actual_sha256: &[u8; 32],
+) -> Result<String, String> {
+    let manifest: SingBoxManifest = serde_json::from_slice(manifest_bytes)
         .map_err(|e| format!("Manifesto singbox invalido: {e}"))?;
     let entry = manifest
         .files
         .get("sing-box.exe")
         .ok_or_else(|| "Manifesto sem entrada para sing-box.exe.".to_owned())?;
+    if actual_size != entry.size {
+        return Err(format!(
+            "Tamanho inesperado em sing-box.exe (esperado {}, encontrado {}).",
+            entry.size, actual_size
+        ));
+    }
+    let expected = decode_hex_32(&entry.sha256)
+        .ok_or_else(|| format!("SHA-256 invalido no manifesto v{}.", manifest.version))?;
+    if actual_sha256 != &expected {
+        return Err(format!(
+            "SHA-256 de sing-box.exe nao confere com o manifesto v{}.",
+            manifest.version
+        ));
+    }
+    Ok(manifest.version)
+}
 
-    let meta =
-        fs::metadata(exe_path).map_err(|e| format!("Falha ao inspecionar sing-box.exe: {e}"))?;
+pub fn verify_singbox_binary(exe_path: &Path, manifest_path: &Path) -> Result<(), String> {
+    let mut file = match fs::File::open(exe_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(format!(
+                "Binario sing-box nao encontrado em {}. Execute scripts/prepare-singbox.ps1.",
+                exe_path.display()
+            ));
+        }
+        Err(e) => return Err(format!("Falha ao abrir sing-box.exe: {e}")),
+    };
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Falha ao inspecionar sing-box.exe: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "Binario sing-box nao encontrado em {}. Execute scripts/prepare-singbox.ps1.",
+            exe_path.display()
+        ));
+    }
+
+    let manifest_bytes =
+        fs::read(manifest_path).map_err(|e| format!("Falha ao ler manifesto singbox: {e}"))?;
+    let manifest: SingBoxManifest = serde_json::from_slice(&manifest_bytes)
+        .map_err(|e| format!("Manifesto singbox invalido: {e}"))?;
+    let entry = manifest
+        .files
+        .get("sing-box.exe")
+        .ok_or_else(|| "Manifesto sem entrada para sing-box.exe.".to_owned())?;
     if meta.len() != entry.size {
         return Err(format!(
             "Tamanho inesperado em sing-box.exe (esperado {}, encontrado {}).",
@@ -52,11 +91,11 @@ pub fn verify_singbox_binary(exe_path: &Path, manifest_path: &Path) -> Result<()
             meta.len()
         ));
     }
+    let expected = decode_hex_32(&entry.sha256)
+        .ok_or_else(|| format!("SHA-256 invalido no manifesto v{}.", manifest.version))?;
 
-    let mut file =
-        fs::File::open(exe_path).map_err(|e| format!("Falha ao abrir sing-box.exe: {e}"))?;
     let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
+    let mut buf = vec![0u8; 1024 * 1024];
     loop {
         let n = file
             .read(&mut buf)
@@ -66,8 +105,8 @@ pub fn verify_singbox_binary(exe_path: &Path, manifest_path: &Path) -> Result<()
         }
         hasher.update(&buf[..n]);
     }
-    let actual_hex = bytes_to_lower_hex(&hasher.finalize());
-    if actual_hex != entry.sha256.to_ascii_lowercase() {
+    let digest = hasher.finalize();
+    if digest.as_slice() != expected.as_slice() {
         return Err(format!(
             "SHA-256 de sing-box.exe nao confere com o manifesto v{}.",
             manifest.version
@@ -76,14 +115,27 @@ pub fn verify_singbox_binary(exe_path: &Path, manifest_path: &Path) -> Result<()
     Ok(())
 }
 
-fn bytes_to_lower_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
+fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
-    out
+}
+
+pub fn decode_hex_32(hex: &str) -> Option<[u8; 32]> {
+    let bytes = hex.trim().as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let hi = decode_hex_nibble(bytes[i * 2])?;
+        let lo = decode_hex_nibble(bytes[i * 2 + 1])?;
+        *slot = (hi << 4) | lo;
+    }
+    Some(out)
 }
 
 pub fn build_singbox_config(
@@ -93,7 +145,7 @@ pub fn build_singbox_config(
     route_addresses: &[IpPrefix],
     resolved_peer_ip: Option<IpAddr>,
 ) -> Value {
-    let mtu = wg.effective_mtu();
+    let mtu = wg.effective_mtu_for_peer(resolved_peer_ip);
     let peer_addr = resolved_peer_ip
         .map(|ip| ip.to_string())
         .unwrap_or_else(|| wg.peer.endpoint_host.clone());
@@ -129,42 +181,82 @@ pub fn build_singbox_config(
         peer_obj["pre_shared_key"] = json!(psk);
     }
 
-    let mut rules: Vec<Value> = Vec::new();
-    let block_ipv6 = !wg.has_ipv6_tunnel();
+    let mut rules: Vec<Value> = Vec::with_capacity(8);
 
+    // L7 SNI/HTTP/QUIC-443 sniff so CDN/updates/assets go direct even on shared Cloudflare anycast IPs.
+    // High-port UDP voice/stream packets never match these sniff rules.
+    rules.push(json!({
+        "network": "tcp",
+        "action": "sniff",
+        "sniffer": ["tls", "http"],
+        "timeout": "100ms"
+    }));
+    rules.push(json!({
+        "network": "udp",
+        "port": 443,
+        "action": "sniff",
+        "sniffer": ["quic"],
+        "timeout": "100ms"
+    }));
+
+    let mut direct_suffixes = vec![
+        "cdn.discordapp.com",
+        "media.discordapp.net",
+        "images-ext-1.discordapp.net",
+        "images-ext-2.discordapp.net",
+        "updates.discord.com",
+        "dl.discordapp.net",
+        "dl-ptb.discordapp.net",
+        "dl-canary.discordapp.net",
+    ];
+    if mode == RoutingMode::SplitVoiceBr {
+        direct_suffixes.push("latency.discord.media");
+    }
+    rules.push(json!({
+        "domain_suffix": direct_suffixes,
+        "outbound": "direct"
+    }));
+
+    let block_ipv6 = !wg.has_ipv6_tunnel();
     if block_ipv6 {
+        let mut or_rules: Vec<Value> = Vec::with_capacity(3);
         if !targets.process_paths.is_empty() {
-            rules.push(json!({
-                "ip_version": 6,
-                "process_path": targets.process_paths,
-                "action": "reject"
-            }));
-        }
-        if !targets.process_path_regex.is_empty() {
-            rules.push(json!({
-                "ip_version": 6,
-                "process_path_regex": targets.process_path_regex,
-                "action": "reject"
-            }));
+            or_rules.push(json!({ "process_path": targets.process_paths }));
         }
         if !targets.process_names.is_empty() {
+            or_rules.push(json!({ "process_name": targets.process_names }));
+        }
+        if !targets.process_path_regex.is_empty() {
+            or_rules.push(json!({ "process_path_regex": targets.process_path_regex }));
+        }
+        if or_rules.len() == 1 {
+            let mut single = or_rules.pop().unwrap_or_else(|| json!({}));
+            if let Some(obj) = single.as_object_mut() {
+                obj.insert("ip_version".to_owned(), json!(6));
+                obj.insert("action".to_owned(), json!("reject"));
+            }
+            rules.push(single);
+        } else if !or_rules.is_empty() {
             rules.push(json!({
-                "ip_version": 6,
-                "process_name": targets.process_names,
+                "type": "logical",
+                "mode": "and",
+                "rules": [
+                    { "ip_version": 6 },
+                    {
+                        "type": "logical",
+                        "mode": "or",
+                        "rules": or_rules
+                    }
+                ],
                 "action": "reject"
             }));
         }
     }
 
+    // Hot-path order: exact process_path -> exact process_name -> regex fallback.
     if !targets.process_paths.is_empty() {
         rules.push(json!({
             "process_path": targets.process_paths,
-            "outbound": "wg-out"
-        }));
-    }
-    if !targets.process_path_regex.is_empty() {
-        rules.push(json!({
-            "process_path_regex": targets.process_path_regex,
             "outbound": "wg-out"
         }));
     }
@@ -174,19 +266,23 @@ pub fn build_singbox_config(
             "outbound": "wg-out"
         }));
     }
+    if !targets.process_path_regex.is_empty() {
+        rules.push(json!({
+            "process_path_regex": targets.process_path_regex,
+            "outbound": "wg-out"
+        }));
+    }
 
-    json!({
+    let mut route_obj = json!({
+        "auto_detect_interface": true,
+        "final": "direct",
+        "rules": rules
+    });
+
+    let mut cfg = json!({
         "log": {
-            "level": "warn",
-            "timestamp": true
-        },
-        "dns": {
-            "servers": [
-                {
-                    "type": "local",
-                    "tag": "dns-local"
-                }
-            ]
+            "level": "error",
+            "timestamp": false
         },
         "inbounds": [tun_inbound],
         "endpoints": [
@@ -196,7 +292,6 @@ pub fn build_singbox_config(
                 "system": false,
                 "mtu": mtu,
                 "udp_timeout": "5m",
-                "udp_fragment": true,
                 "address": wg.interface.addresses,
                 "private_key": wg.interface.private_key,
                 "peers": [peer_obj],
@@ -209,18 +304,26 @@ pub fn build_singbox_config(
                 "type": "direct",
                 "tag": "direct"
             }
-        ],
-        "route": {
-            "default_domain_resolver": "dns-local",
-            "auto_detect_interface": true,
-            "final": "direct",
-            "rules": rules
-        }
-    })
+        ]
+    });
+
+    if resolved_peer_ip.is_none() {
+        cfg["dns"] = json!({
+            "servers": [
+                {
+                    "type": "local",
+                    "tag": "dns-local"
+                }
+            ]
+        });
+        route_obj["default_domain_resolver"] = json!("dns-local");
+    }
+    cfg["route"] = route_obj;
+    cfg
 }
 
 pub fn validate_config_with_singbox(singbox_exe: &Path, config: &Value) -> Result<(), String> {
-    let json_text = serde_json::to_string_pretty(config)
+    let json_bytes = serde_json::to_vec(config)
         .map_err(|e| format!("Falha ao serializar JSON do sing-box: {e}"))?;
 
     let mut cmd = Command::new(singbox_exe);
@@ -241,9 +344,8 @@ pub fn validate_config_with_singbox(singbox_exe: &Path, config: &Value) -> Resul
 
     if let Some(mut stdin) = child.stdin.take() {
         stdin
-            .write_all(json_text.as_bytes())
+            .write_all(&json_bytes)
             .map_err(|e| format!("Falha ao enviar JSON para sing-box check: {e}"))?;
-        let _ = stdin.flush();
     }
 
     let output = child
@@ -355,7 +457,18 @@ mod tests {
                     RoutingMode::SplitVoiceBr => split_base_prefixes(&resolved),
                 };
                 for wg in [&ipv4_wg, &dual_wg, &host_wg] {
-                    let cfg = build_singbox_config(wg, &targets, routing_mode, &prefixes, None);
+                    let resolved_ip = if wg.peer.endpoint_host == "185.159.157.2" {
+                        Some("185.159.157.2".parse().unwrap())
+                    } else {
+                        None
+                    };
+                    let cfg =
+                        build_singbox_config(wg, &targets, routing_mode, &prefixes, resolved_ip);
+                    if resolved_ip.is_some() {
+                        assert!(cfg.get("dns").is_none());
+                    } else {
+                        assert!(cfg.get("dns").is_some());
+                    }
                     validate_config_with_singbox(&exe, &cfg).unwrap_or_else(|e| {
                         panic!(
                             "sing-box check failed for target={target_mode:?}, mode={routing_mode:?}, v6={}: {e}",

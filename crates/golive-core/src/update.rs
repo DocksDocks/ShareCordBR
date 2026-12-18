@@ -1,15 +1,66 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const APP_RELEASES_API_HOST: &str = "api.github.com";
 pub const APP_RELEASES_API_PATH: &str = "/repos/DocksDocks/ShareCordBR/releases/latest";
 pub const APP_RELEASES_URL_PREFIX: &str = "https://github.com/DocksDocks/ShareCordBR/releases/";
 const APP_UPDATE_USER_AGENT: &str = "ShareCordBR/1.0";
+const UPDATE_CACHE_FILE: &str = "update-cache.json";
+const UPDATE_CACHE_TTL_SECS: u64 = 12 * 60 * 60;
 
 /// Metadata for a newer stable GitHub release of ShareCordBR.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppUpdateInfo {
     pub version: String,
     pub release_url: String,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct UpdateCache {
+    last_checked_unix_secs: u64,
+    etag: Option<String>,
+    cached_update: Option<AppUpdateInfo>,
+}
+
+fn unix_secs_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn load_update_cache(data_dir: &Path) -> UpdateCache {
+    let Ok(raw) = fs::read_to_string(data_dir.join(UPDATE_CACHE_FILE)) else {
+        return UpdateCache::default();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+fn save_update_cache(data_dir: &Path, cache: &UpdateCache) {
+    let path = data_dir.join(UPDATE_CACHE_FILE);
+    let tmp = crate::settings::unique_temp_path(&path);
+    if let Ok(bytes) = serde_json::to_vec(cache)
+        && fs::write(&tmp, &bytes).is_ok()
+        && crate::settings::atomic_replace_file(&tmp, &path).is_err()
+    {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
+fn valid_cached_update(
+    info: Option<&AppUpdateInfo>,
+    current_version: &str,
+) -> Option<AppUpdateInfo> {
+    let info = info?;
+    let remote = parse_semver_triplet(&info.version)?;
+    let current = parse_semver_triplet(current_version)?;
+    if remote > current && info.release_url.starts_with(APP_RELEASES_URL_PREFIX) {
+        Some(info.clone())
+    } else {
+        None
+    }
 }
 
 #[derive(Deserialize)]
@@ -83,22 +134,91 @@ pub fn parse_newer_release(body: &[u8], current_version: &str) -> Option<AppUpda
     })
 }
 
+/// Checks GitHub Releases using a 12-hour persistent cache and `If-None-Match` ETag revalidation.
+#[cfg(windows)]
+pub fn check_latest_update_cached(data_dir: &Path, current_version: &str) -> Option<AppUpdateInfo> {
+    let now = unix_secs_now();
+    let mut cache = load_update_cache(data_dir);
+    let cached_valid = valid_cached_update(cache.cached_update.as_ref(), current_version);
+    if cache.last_checked_unix_secs > 0
+        && now.saturating_sub(cache.last_checked_unix_secs) < UPDATE_CACHE_TTL_SECS
+    {
+        return cached_valid;
+    }
+
+    let mut headers = String::from("Accept: application/vnd.github+json\r\n");
+    if let Some(etag) = cache.etag.as_deref()
+        && !etag.is_empty()
+        && !etag.contains('\r')
+        && !etag.contains('\n')
+    {
+        headers.push_str("If-None-Match: ");
+        headers.push_str(etag);
+        headers.push_str("\r\n");
+    }
+
+    let Ok(resp) = crate::proton::winhttp_request_with_options(
+        APP_RELEASES_API_HOST,
+        APP_UPDATE_USER_AGENT,
+        "GET",
+        APP_RELEASES_API_PATH,
+        &headers,
+        None,
+        &crate::proton::FAST_HTTP_TIMEOUTS,
+        256 * 1024,
+        true,
+    ) else {
+        return cached_valid;
+    };
+
+    if resp.status == 304 {
+        cache.last_checked_unix_secs = now;
+        cache.cached_update = cached_valid.clone();
+        save_update_cache(data_dir, &cache);
+        return cached_valid;
+    }
+
+    if !(200..300).contains(&resp.status) {
+        return cached_valid;
+    }
+
+    let newer = parse_newer_release(&resp.body, current_version);
+    let updated_cache = UpdateCache {
+        last_checked_unix_secs: now,
+        etag: resp.etag.or(cache.etag),
+        cached_update: newer.clone(),
+    };
+    save_update_cache(data_dir, &updated_cache);
+    newer
+}
+
+#[cfg(not(windows))]
+pub fn check_latest_update_cached(
+    _data_dir: &Path,
+    _current_version: &str,
+) -> Option<AppUpdateInfo> {
+    None
+}
+
 /// Silently checks GitHub Releases for a newer stable version of ShareCordBR.
 #[cfg(windows)]
 pub fn check_for_app_update(current_version: &str) -> Option<AppUpdateInfo> {
-    let (status, body) = crate::proton::winhttp_request(
+    let resp = crate::proton::winhttp_request_with_options(
         APP_RELEASES_API_HOST,
         APP_UPDATE_USER_AGENT,
         "GET",
         APP_RELEASES_API_PATH,
         "Accept: application/vnd.github+json\r\n",
         None,
+        &crate::proton::FAST_HTTP_TIMEOUTS,
+        256 * 1024,
+        false,
     )
     .ok()?;
-    if !(200..300).contains(&status) {
+    if !(200..300).contains(&resp.status) {
         return None;
     }
-    parse_newer_release(&body, current_version)
+    parse_newer_release(&resp.body, current_version)
 }
 
 /// Stub on non-Windows targets where WinHTTP is unavailable.
@@ -182,5 +302,18 @@ mod tests {
         );
         assert!(parse_newer_release(&release_json("v1.1.0", "", false, false), "1.0.0").is_none());
         assert!(parse_newer_release(b"{not json", "1.0.0").is_none());
+    }
+
+    #[test]
+    fn cached_update_invalidates_once_current_version_catches_up() {
+        let info = AppUpdateInfo {
+            version: "1.1.0".into(),
+            release_url: format!("{APP_RELEASES_URL_PREFIX}tag/v1.1.0"),
+        };
+        assert_eq!(
+            valid_cached_update(Some(&info), "1.0.0"),
+            Some(info.clone())
+        );
+        assert_eq!(valid_cached_update(Some(&info), "1.1.0"), None);
     }
 }
