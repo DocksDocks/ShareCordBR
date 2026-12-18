@@ -164,26 +164,28 @@ try {
         Remove-Item -LiteralPath $BackupDir -Recurse -Force
     }
 
-    $manifestObj = [ordered]@{
-        version       = $Version
-        archiveUrl    = $ArchiveUrl
-        archiveSha256 = $ExpectedArchiveSha256
-        files         = [ordered]@{
-            "sing-box.exe" = $extractedMeta["sing-box.exe"]
-            "LICENSE"      = $extractedMeta["LICENSE"]
+    if ($RefreshManifest -or $null -eq $existingManifest) {
+        $manifestObj = [ordered]@{
+            version       = $Version
+            archiveUrl    = $ArchiveUrl
+            archiveSha256 = $ExpectedArchiveSha256
+            files         = [ordered]@{
+                "sing-box.exe" = $extractedMeta["sing-box.exe"]
+                "LICENSE"      = $extractedMeta["LICENSE"]
+            }
         }
-    }
-    $newManifestText = ($manifestObj | ConvertTo-Json -Depth 4) + "`n"
-    $writeManifest = $true
-    if (Test-Path -LiteralPath $ManifestPath -PathType Leaf) {
-        $oldManifestText = [System.IO.File]::ReadAllText($ManifestPath, [System.Text.Encoding]::UTF8)
-        if ($oldManifestText.Replace("`r`n", "`n") -ceq $newManifestText) {
-            $writeManifest = $false
+        $newManifestText = ($manifestObj | ConvertTo-Json -Depth 4) + "`n"
+        $writeManifest = $true
+        if (Test-Path -LiteralPath $ManifestPath -PathType Leaf) {
+            $oldManifestText = [System.IO.File]::ReadAllText($ManifestPath, [System.Text.Encoding]::UTF8)
+            if ($oldManifestText.Replace("`r`n", "`n") -ceq $newManifestText) {
+                $writeManifest = $false
+            }
         }
-    }
-    if ($writeManifest) {
-        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-        [System.IO.File]::WriteAllText($ManifestPath, $newManifestText, $utf8NoBom)
+        if ($writeManifest) {
+            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+            [System.IO.File]::WriteAllText($ManifestPath, $newManifestText, $utf8NoBom)
+        }
     }
 
     Write-Host "Prepared sing-box $Version in $TargetDir"
