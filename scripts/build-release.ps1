@@ -1,233 +1,147 @@
 [CmdletBinding()]
 param(
-  [switch]$AllowDirty
+    [switch]$AllowDirty,
+    [switch]$SkipTests
 )
 
+$ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
-$ErrorActionPreference = "Stop"
 
-function Get-FileSha256([string]$Path) {
-  $stream = [IO.File]::OpenRead($Path)
-  $sha256 = [Security.Cryptography.SHA256]::Create()
-  try {
-    return ([BitConverter]::ToString($sha256.ComputeHash($stream))).Replace("-", "")
-  } finally {
-    $sha256.Dispose()
-    $stream.Dispose()
-  }
-}
+function Get-Sha256Hex {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path
+    )
 
-function Get-FileTreeSha256([string]$Root) {
-  $rootPath = (Resolve-Path -LiteralPath $Root).Path
-  $pending = New-Object Collections.Generic.Queue[string]
-  $relativePaths = New-Object Collections.Generic.List[string]
-  $pending.Enqueue($rootPath)
-  while ($pending.Count -ne 0) {
-    $directory = $pending.Dequeue()
-    foreach ($item in Get-ChildItem -LiteralPath $directory -Force) {
-      if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
-        throw "The unpacked manager contains a reparse point."
-      }
-      if ($item.PSIsContainer) {
-        $pending.Enqueue($item.FullName)
-      } else {
-        $relativePaths.Add($item.FullName.Substring($rootPath.Length + 1).Replace("\", "/"))
-      }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $stream = [System.IO.File]::OpenRead($Path)
+        try {
+            $hashBytes = $sha.ComputeHash($stream)
+            return ([System.BitConverter]::ToString($hashBytes) -replace '-', '').ToLowerInvariant()
+        } finally {
+            $stream.Dispose()
+        }
+    } finally {
+        $sha.Dispose()
     }
-  }
-  $relativePaths.Sort([StringComparer]::Ordinal)
-  $canonical = New-Object Text.StringBuilder
-  foreach ($relativePath in $relativePaths) {
-    $fileHash = Get-FileSha256 (Join-Path $rootPath $relativePath.Replace("/", "\"))
-    [void]$canonical.Append($fileHash).Append("  ").Append($relativePath).Append("`n")
-  }
-  $sha256 = [Security.Cryptography.SHA256]::Create()
-  try {
-    $bytes = [Text.UTF8Encoding]::new($false).GetBytes($canonical.ToString())
-    return ([BitConverter]::ToString($sha256.ComputeHash($bytes))).Replace("-", "")
-  } finally {
-    $sha256.Dispose()
-  }
 }
 
-$repositoryRoot = Split-Path -Parent $PSScriptRoot
-$package = Get-Content -LiteralPath (Join-Path $repositoryRoot "package.json") -Raw | ConvertFrom-Json
-$packageLockPath = Join-Path $repositoryRoot "package-lock.json"
-$lockVersions = @(& node.exe -e "const fs=require('fs');const lock=JSON.parse(fs.readFileSync(process.argv[1],'utf8'));console.log(lock.version);console.log(lock.packages[''].version);" $packageLockPath)
-if ($LASTEXITCODE -ne 0 -or $lockVersions.Count -ne 2 -or $package.version -ne "0.2.6" -or $lockVersions[0] -ne $package.version -or $lockVersions[1] -ne $package.version) {
-  throw "package.json and package-lock.json must identify release 0.2.6."
-}
-if ($package.build.win.signExecutable -ne $false) {
-  throw "The release must disable Windows executable signing explicitly."
-}
-$actualNodeVersion = (& node.exe --version).Trim()
-if ($LASTEXITCODE -ne 0 -or $package.engines.node -ne "24.18.0" -or $actualNodeVersion -ne "v$($package.engines.node)") {
-  throw "The release requires Node.js $($package.engines.node)."
-}
-$expectedNpmVersion = ([string]$package.packageManager).Replace("npm@", "")
-$actualNpmVersion = (& npm.cmd --version).Trim()
-if ($LASTEXITCODE -ne 0 -or $expectedNpmVersion -ne "11.16.0" -or $actualNpmVersion -ne $expectedNpmVersion) {
-  throw "The release requires npm $expectedNpmVersion."
+function Invoke-CheckedCommand {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Exe,
+        [Parameter(Mandatory = $true)]
+        [string[]]$Args,
+        [Parameter(Mandatory = $true)]
+        [string]$Description
+    )
+
+    Write-Host "==> $Description"
+    & $Exe @Args
+    if ($LASTEXITCODE -ne 0) {
+        throw "$Description failed with exit code $LASTEXITCODE."
+    }
 }
 
-$sourceCommit = (& git.exe -C $repositoryRoot rev-parse HEAD).Trim()
-if ($LASTEXITCODE -ne 0 -or $sourceCommit -notmatch '^[0-9a-f]{40}$') {
-  throw "The source commit could not be identified."
+$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$CargoTomlPath = Join-Path $RepoRoot 'Cargo.toml'
+if (-not (Test-Path -LiteralPath $CargoTomlPath -PathType Leaf)) {
+    throw "Cargo.toml not found at $CargoTomlPath."
 }
-$gitStatus = (& git.exe -C $repositoryRoot status --porcelain=v1 --untracked-files=all) -join "`n"
+
+$CargoTomlRaw = [System.IO.File]::ReadAllText($CargoTomlPath)
+if ($CargoTomlRaw -notmatch '(?ms)^\[workspace\.package\].*?^\s*version\s*=\s*"(\d+\.\d+\.\d+)"') {
+    throw 'Could not parse [workspace.package] version from Cargo.toml.'
+}
+$Version = $Matches[1]
+
+$DirtyLines = @(git -C $RepoRoot status --porcelain)
 if ($LASTEXITCODE -ne 0) {
-  throw "The Git worktree state could not be read."
+    throw 'Failed to inspect git working tree status.'
 }
-$sourceState = if ($AllowDirty) { "development" } else { "release" }
-if (-not $AllowDirty) {
-  if (-not [string]::IsNullOrEmpty($gitStatus)) {
-    throw "A release requires a clean Git worktree."
-  }
-  $tagName = "v$($package.version)"
-  $tagType = (& git.exe -C $repositoryRoot cat-file -t $tagName).Trim()
-  if ($LASTEXITCODE -ne 0 -or $tagType -ne "tag") {
-    throw "A release requires the annotated tag $tagName."
-  }
-  $tagCommit = (& git.exe -C $repositoryRoot rev-parse "$tagName^{commit}").Trim()
-  if ($LASTEXITCODE -ne 0 -or $tagCommit -ne $sourceCommit) {
-    throw "The annotated release tag does not identify HEAD."
-  }
+$IsDirty = ($DirtyLines.Count -gt 0)
+if ($IsDirty -and -not $AllowDirty) {
+    throw 'Git working tree is dirty. Commit or stash changes, or re-run with -AllowDirty.'
+}
+$BuildState = if ($AllowDirty -or $IsDirty) { 'development' } else { 'release' }
+
+$PrepareScript = Join-Path $PSScriptRoot 'prepare-singbox.ps1'
+$PsHostExe = (Get-Process -Id $PID).Path
+Invoke-CheckedCommand -Exe $PsHostExe -Args @(
+    '-NoProfile',
+    '-ExecutionPolicy', 'Bypass',
+    '-File', $PrepareScript
+) -Description 'Preparing and verifying sing-box runtime'
+
+if (-not $IsDirty -and -not $AllowDirty) {
+    $PostPrepareDirty = @(git -C $RepoRoot status --porcelain)
+    if ($PostPrepareDirty.Count -gt 0) {
+        throw 'prepare-singbox.ps1 modified tracked files in the working tree.'
+    }
 }
 
-& npm.cmd ci --strict-allow-scripts=true --dangerously-allow-all-scripts=false --ignore-scripts=false
+Push-Location $RepoRoot
+try {
+    if (-not $SkipTests) {
+        $NextestCmd = Get-Command 'cargo-nextest' -ErrorAction SilentlyContinue
+        if ($null -ne $NextestCmd) {
+            Invoke-CheckedCommand -Exe 'cargo' -Args @('nextest', 'run', '--workspace') -Description 'Running workspace tests (cargo-nextest)'
+        } else {
+            Invoke-CheckedCommand -Exe 'cargo' -Args @('test', '--workspace') -Description 'Running workspace tests (cargo test)'
+        }
+    }
+
+    Invoke-CheckedCommand -Exe 'cargo' -Args @('build', '--release', '-p', 'sharecord-br', '--features', 'embed-runtime') -Description 'Building standalone ShareCordBR.exe'
+} finally {
+    Pop-Location
+}
+
+$TargetDir = if (-not [string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
+    if ([System.IO.Path]::IsPathRooted($env:CARGO_TARGET_DIR)) {
+        $env:CARGO_TARGET_DIR
+    } else {
+        Join-Path $RepoRoot $env:CARGO_TARGET_DIR
+    }
+} else {
+    Join-Path $RepoRoot 'target'
+}
+
+$ExePath = Join-Path $TargetDir 'release\sharecord-br.exe'
+if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) {
+    throw "Required release executable missing: $ExePath"
+}
+
+$ReleaseDir = Join-Path $RepoRoot 'release'
+if (Test-Path -LiteralPath $ReleaseDir) {
+    Get-ChildItem -LiteralPath $ReleaseDir -Force | Remove-Item -Recurse -Force
+} else {
+    [System.IO.Directory]::CreateDirectory($ReleaseDir) | Out-Null
+}
+
+$OutExe = Join-Path $ReleaseDir 'ShareCordBR.exe'
+Copy-Item -LiteralPath $ExePath -Destination $OutExe -Force
+
+Write-Host '==> Smoke-testing standalone ShareCordBR.exe (--check-runtime)'
+$RuntimeOut = & $OutExe --check-runtime 2>&1 | Out-String
 if ($LASTEXITCODE -ne 0) {
-  throw "Dependency installation failed with exit code $LASTEXITCODE."
+    throw "Standalone --check-runtime failed (exit $LASTEXITCODE): $RuntimeOut"
 }
+Write-Host $RuntimeOut.Trim()
 
-& npm.cmd run verify
+Write-Host '==> Smoke-testing standalone ShareCordBR.exe (--check-discovery)'
+$DiscoveryOut = & $OutExe --check-discovery 2>&1 | Out-String
 if ($LASTEXITCODE -ne 0) {
-  throw "Verification failed with exit code $LASTEXITCODE."
+    throw "Standalone --check-discovery failed (exit $LASTEXITCODE): $DiscoveryOut"
 }
+Write-Host $DiscoveryOut.Trim()
 
-$releaseDirectory = Join-Path $repositoryRoot "release"
-if (Test-Path -LiteralPath $releaseDirectory) {
-  Remove-Item -LiteralPath $releaseDirectory -Recurse -Force
-}
-
-& npm.cmd run build:win
-if ($LASTEXITCODE -ne 0) {
-  throw "The Windows build failed with exit code $LASTEXITCODE."
-}
-if (-not $AllowDirty) {
-  $postBuildCommit = (& git.exe -C $repositoryRoot rev-parse HEAD).Trim()
-  $postBuildStatus = (& git.exe -C $repositoryRoot status --porcelain=v1 --untracked-files=all) -join "`n"
-  if ($LASTEXITCODE -ne 0 -or $postBuildCommit -ne $sourceCommit -or -not [string]::IsNullOrEmpty($postBuildStatus)) {
-    throw "The release source changed during dependency installation or build."
-  }
-}
-
-$setup = Join-Path $releaseDirectory "GoLiveBypassSafeSetup.exe"
-$unpackedManager = Join-Path $releaseDirectory "win-unpacked\GoLiveBypass Safe.exe"
-$installerScript = Join-Path $releaseDirectory "Install-GoLiveBypassSafe.ps1"
-$batchInstaller = Join-Path $releaseDirectory "Install-GoLiveBypassSafe.bat"
-$sourceProvenance = Join-Path $releaseDirectory "SOURCE.txt"
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot "Install-GoLiveBypassSafe.bat") -Destination $batchInstaller -Force
-
-$controller = Get-Content -LiteralPath (Join-Path $PSScriptRoot "install-release.ps1") -Raw
-$controller = $controller.Replace("__RELEASE_VERSION__", [string]$package.version)
-$controller = $controller.Replace("__SOURCE_COMMIT__", $sourceCommit)
-$controller = $controller.Replace("__SOURCE_STATE__", $sourceState)
-$controller = $controller.Replace("__SETUP_SHA256__", (Get-FileSha256 $setup))
-$controller = $controller.Replace("__MANAGER_TREE_SHA256__", (Get-FileTreeSha256 (Split-Path -Parent $unpackedManager)))
-if ($controller.Contains("__RELEASE_VERSION__") -or $controller.Contains("__SOURCE_COMMIT__") -or $controller.Contains("__SOURCE_STATE__") -or $controller.Contains("__SETUP_SHA256__") -or $controller.Contains("__MANAGER_TREE_SHA256__")) {
-  throw "The release controller still contains unresolved build placeholders."
-}
-[IO.File]::WriteAllText($installerScript, $controller, [Text.Encoding]::ASCII)
-
-$manifest = Get-Content -LiteralPath (Join-Path $repositoryRoot "vendor\tor-manifest.json") -Raw | ConvertFrom-Json
-$packagedRuntime = Join-Path $releaseDirectory "win-unpacked\resources\runtime"
-foreach ($name in @("gateway-relay.cjs", "payload.cjs", "proxy.pac", "runtime-safety.cjs")) {
-  $sourceFile = Join-Path $repositoryRoot "runtime\$name"
-  $packagedFile = Join-Path $packagedRuntime $name
-  if ((Get-FileSha256 $sourceFile) -ne (Get-FileSha256 $packagedFile)) {
-    throw "The packaged runtime file '$name' no longer matches its source."
-  }
-}
-$sourceManifest = Join-Path $repositoryRoot "vendor\tor-manifest.json"
-$packagedManifest = Join-Path $packagedRuntime "tor-manifest.json"
-if ((Get-FileSha256 $sourceManifest) -ne (Get-FileSha256 $packagedManifest)) {
-  throw "The packaged Tor manifest no longer matches its source."
-}
-$packagedTorRoot = Join-Path $packagedRuntime "tor"
-$actualTorFiles = @(Get-ChildItem -LiteralPath $packagedTorRoot -Recurse -File | ForEach-Object {
-  if (($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
-    throw "The packaged Tor runtime contains a reparse point."
-  }
-  $_.FullName.Substring($packagedTorRoot.Length + 1).Replace("\", "/")
-})
-$listedTorFiles = @($manifest.files.PSObject.Properties.Name)
-if (@(Compare-Object $listedTorFiles $actualTorFiles).Count -ne 0) {
-  throw "The packaged Tor file tree no longer matches the manifest."
-}
-foreach ($property in $manifest.files.PSObject.Properties) {
-  $packagedFile = Join-Path $packagedTorRoot $property.Name.Replace("/", "\")
-  if ((Get-FileSha256 $packagedFile).ToLowerInvariant() -ne $property.Value) {
-    throw "The packaged Tor file '$($property.Name)' no longer matches the manifest."
-  }
-}
-
-if ((Get-Item -LiteralPath $unpackedManager).VersionInfo.FileVersion -ne [string]$package.version) {
-  throw "The unpacked manager version does not match package.json."
-}
-$fuseTool = Join-Path $repositoryRoot "node_modules\@electron\fuses\dist\bin.js"
-$fuseOutput = (& node.exe $fuseTool read --app $unpackedManager 2>&1) -join "`n"
-if ($LASTEXITCODE -ne 0) {
-  throw "Electron fuse inspection failed."
-}
-foreach ($expectedFuse in @(
-  "RunAsNode is Disabled",
-  "EnableCookieEncryption is Enabled",
-  "EnableNodeOptionsEnvironmentVariable is Disabled",
-  "EnableNodeCliInspectArguments is Disabled",
-  "EnableEmbeddedAsarIntegrityValidation is Enabled",
-  "OnlyLoadAppFromAsar is Enabled",
-  "LoadBrowserProcessSpecificV8Snapshot is Disabled",
-  "GrantFileProtocolExtraPrivileges is Enabled"
-)) {
-  if (-not $fuseOutput.Contains($expectedFuse)) {
-    throw "Unexpected Electron fuse state: $expectedFuse."
-  }
-}
-
-[IO.File]::WriteAllLines($sourceProvenance, @(
-  "version=$($package.version)",
-  "commit=$sourceCommit",
-  "state=$sourceState"
-), [Text.Encoding]::ASCII)
-$assets = @($setup, $installerScript, $batchInstaller, $sourceProvenance)
-$checksums = $assets | ForEach-Object {
-  "{0}  {1}" -f (Get-FileSha256 $_), (Split-Path -Leaf $_)
-}
-$checksumPath = Join-Path $releaseDirectory "SHA256SUMS.txt"
-[IO.File]::WriteAllLines($checksumPath, $checksums, [Text.Encoding]::ASCII)
-Remove-Item -LiteralPath (Join-Path $releaseDirectory "win-unpacked") -Recurse -Force
-foreach ($generated in @(".cache", "builder-debug.yml", "builder-effective-config.yaml", "latest.yml", "GoLiveBypassSafeSetup.exe.blockmap")) {
-  Remove-Item -LiteralPath (Join-Path $releaseDirectory $generated) -Recurse -Force -ErrorAction SilentlyContinue
-}
-$bundleName = "GoLiveBypassSafe-v$($package.version).zip"
-$bundlePath = & (Join-Path $PSScriptRoot "create-release-bundle.ps1") -ReleaseDirectory $releaseDirectory -Version ([string]$package.version)
-if ($bundlePath -ne (Join-Path $releaseDirectory $bundleName)) {
-  throw "The release bundle was not created at the expected path."
-}
-
-foreach ($bundledFile in $assets + @($checksumPath)) {
-  Remove-Item -LiteralPath $bundledFile -Force
-}
-$expectedNames = @($bundleName)
-$actualNames = @(Get-ChildItem -LiteralPath $releaseDirectory -Force | ForEach-Object { $_.Name })
-if (@(Compare-Object $expectedNames $actualNames).Count -ne 0) {
-  throw "The release directory contains an unexpected artifact set."
-}
-if (-not $AllowDirty) {
-  $finalCommit = (& git.exe -C $repositoryRoot rev-parse HEAD).Trim()
-  $finalStatus = (& git.exe -C $repositoryRoot status --porcelain=v1 --untracked-files=all) -join "`n"
-  if ($LASTEXITCODE -ne 0 -or $finalCommit -ne $sourceCommit -or -not [string]::IsNullOrEmpty($finalStatus)) {
-    throw "The release source changed while artifacts were being verified."
-  }
-}
-"Release build $($package.version) from $sourceCommit verified."
+$ExeSize = (Get-Item -LiteralPath $OutExe).Length
+$ExeHash = Get-Sha256Hex -Path $OutExe
+Write-Host ''
+Write-Host 'Standalone release executable created and verified:'
+Write-Host "  Path:    $OutExe"
+Write-Host "  Version: $Version"
+Write-Host "  Size:    $ExeSize bytes"
+Write-Host "  SHA256:  $ExeHash"
+Write-Host "  State:   $BuildState"

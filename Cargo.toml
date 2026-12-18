@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+members = ["crates/golive-core", "crates/golive-app"]
+default-members = ["crates/golive-core", "crates/golive-app"]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+license = "MIT"
+
+[profile.dev.package."*"]
+opt-level = "s"
+codegen-units = 32
+
+[profile.test.package."*"]
+opt-level = "s"
+codegen-units = 32
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

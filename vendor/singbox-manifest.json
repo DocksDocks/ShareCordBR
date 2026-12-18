@@ -1,0 +1,15 @@
+{
+    "version":  "1.14.10",
+    "archiveUrl":  "https://github.com/SagerNet/sing-box/releases/download/v1.14.10/sing-box-1.14.10-windows-amd64.zip",
+    "archiveSha256":  "d7511909646e200c4e37ca518755d9c111d890eb41db7314e88c92c5f8005a77",
+    "files":  {
+                  "sing-box.exe":  {
+                                       "sha256":  "60b7336156e510111d69ebe58a82d3cef4f96450ee1c4aa65927bd2c4bf4f663",
+                                       "size":  73973248
+                                   },
+                  "LICENSE":  {
+                                  "sha256":  "bb3805862b583aee73ad6f7805ec634747a37257a637a3069857843f05ea589c",
+                                  "size":  808
+                              }
+              }
+}

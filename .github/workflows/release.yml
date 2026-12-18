@@ -21,11 +21,12 @@ jobs:
       contents: read
     outputs:
       release-tag: ${{ steps.build.outputs.release_tag }}
+      release-title: ${{ steps.build.outputs.release_title }}
       source-commit: ${{ steps.build.outputs.source_commit }}
       tag-object: ${{ steps.build.outputs.tag_object }}
-      zip-name: ${{ steps.build.outputs.zip_name }}
-      zip-hash: ${{ steps.build.outputs.zip_hash }}
-      zip-size: ${{ steps.build.outputs.zip_size }}
+      asset-name: ${{ steps.build.outputs.asset_name }}
+      asset-hash: ${{ steps.build.outputs.asset_hash }}
+      asset-size: ${{ steps.build.outputs.asset_size }}
     steps:
       - name: Check out tagged source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -33,25 +34,36 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Set up Node.js
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - name: Install Rust toolchain (1.99.1)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
-          node-version: 24.18.0
-          cache: npm
+          toolchain: 1.99.1
+          components: clippy, rustfmt
 
-      - name: Pin npm
-        run: npm.cmd install --global npm@11.16.0
+      - name: Restore Rust build cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - name: Validate tag and build release
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: nextest
+
+      - name: Validate tag and build standalone executable
         id: build
         shell: pwsh
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           $ErrorActionPreference = "Stop"
-          $package = Get-Content -LiteralPath "package.json" -Raw | ConvertFrom-Json
-          if ($env:RELEASE_TAG -cne "v$($package.version)" -or $env:RELEASE_TAG -notmatch '^v\d+\.\d+\.\d+$') {
-            throw "Tag does not match package.json."
+          $cargoToml = Get-Content -LiteralPath "Cargo.toml" -Raw
+          if ($cargoToml -notmatch '(?ms)^\[workspace\.package\].*?^\s*version\s*=\s*"(\d+\.\d+\.\d+)"') {
+            throw "Could not parse workspace version from Cargo.toml."
+          }
+          $workspaceVersion = $Matches[1]
+          $displayVersion = $workspaceVersion -replace '^(\d+\.\d+)\.0$', '$1'
+          $releaseTitle = "ShareCordBR $displayVersion"
+          if ($env:RELEASE_TAG -cne "v$workspaceVersion" -or $env:RELEASE_TAG -notmatch '^v\d+\.\d+\.\d+$') {
+            throw "Tag does not match Cargo.toml workspace version."
           }
           if ((git cat-file -t $env:RELEASE_TAG) -cne "tag") {
             throw "Release tags must be annotated."
@@ -60,30 +72,31 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             throw "Release commit must be reachable from origin/main."
           }
-          npm.cmd run build:release
+          & .\scripts\build-release.ps1
           if ($LASTEXITCODE -ne 0) {
             throw "Release build failed with exit code $LASTEXITCODE."
           }
-          $zipName = "GoLiveBypassSafe-$env:RELEASE_TAG.zip"
-          $zip = Join-Path "release" $zipName
+          $assetName = "ShareCordBR.exe"
+          $assetPath = Join-Path "release" $assetName
           $sourceCommit = (git rev-parse HEAD).Trim()
           $tagObject = (git rev-parse "refs/tags/$env:RELEASE_TAG").Trim()
-          $zipHash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
-          $zipSize = (Get-Item -LiteralPath $zip).Length
+          $assetHash = (Get-FileHash -LiteralPath $assetPath -Algorithm SHA256).Hash
+          $assetSize = (Get-Item -LiteralPath $assetPath).Length
           @(
             "release_tag=$env:RELEASE_TAG",
+            "release_title=$releaseTitle",
             "source_commit=$sourceCommit",
             "tag_object=$tagObject",
-            "zip_name=$zipName",
-            "zip_hash=$zipHash",
-            "zip_size=$zipSize"
+            "asset_name=$assetName",
+            "asset_hash=$assetHash",
+            "asset_size=$assetSize"
           ) | Add-Content -LiteralPath $env:GITHUB_OUTPUT -Encoding utf8
 
-      - name: Preserve verified ZIP
+      - name: Preserve verified executable
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: release-zip
-          path: release/GoLiveBypassSafe-${{ github.ref_name }}.zip
+          name: release-exe
+          path: release/ShareCordBR.exe
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
@@ -96,10 +109,10 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Download verified ZIP
+      - name: Download verified executable
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: release-zip
+          name: release-exe
           path: release
 
       - name: Publish verified release
@@ -108,20 +121,22 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
           RELEASE_TAG: ${{ needs.build.outputs.release-tag }}
+          RELEASE_TITLE: ${{ needs.build.outputs.release-title }}
           SOURCE_COMMIT: ${{ needs.build.outputs.source-commit }}
           TAG_OBJECT: ${{ needs.build.outputs.tag-object }}
-          ZIP_NAME: ${{ needs.build.outputs.zip-name }}
-          ZIP_HASH: ${{ needs.build.outputs.zip-hash }}
-          ZIP_SIZE: ${{ needs.build.outputs.zip-size }}
+          ASSET_NAME: ${{ needs.build.outputs.asset-name }}
+          ASSET_HASH: ${{ needs.build.outputs.asset-hash }}
+          ASSET_SIZE: ${{ needs.build.outputs.asset-size }}
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $false
           if ($env:RELEASE_TAG -notmatch '^v\d+\.\d+\.\d+$' -or
+              [string]::IsNullOrWhiteSpace($env:RELEASE_TITLE) -or
               $env:SOURCE_COMMIT -notmatch '^[0-9a-f]{40}$' -or
               $env:TAG_OBJECT -notmatch '^[0-9a-f]{40}$' -or
-              $env:ZIP_NAME -cne "GoLiveBypassSafe-$env:RELEASE_TAG.zip" -or
-              $env:ZIP_HASH -notmatch '^[0-9A-F]{64}$' -or
-              $env:ZIP_SIZE -notmatch '^[1-9][0-9]*$') {
+              $env:ASSET_NAME -cne "ShareCordBR.exe" -or
+              $env:ASSET_HASH -notmatch '^[0-9A-F]{64}$' -or
+              $env:ASSET_SIZE -notmatch '^[1-9][0-9]*$') {
             throw "Build metadata is invalid."
           }
 
@@ -140,43 +155,46 @@ jobs:
             }
           }
 
-          function Assert-ReleaseAsset([object]$Release, [string]$ZipPath) {
+          function Assert-ReleaseAsset([object]$Release, [string]$AssetPath) {
             $assets = @($Release.assets)
             if ($Release.isPrerelease -or $assets.Count -ne 1) {
               throw "Release asset set is invalid."
             }
             $asset = $assets[0]
             if ($asset.state -cne "uploaded" -or
-                $asset.name -cne $env:ZIP_NAME -or
-                [long]$asset.size -ne [long]$env:ZIP_SIZE -or
-                [string]$asset.digest -cne "sha256:$($env:ZIP_HASH.ToLowerInvariant())") {
-              throw "Uploaded release asset does not match the verified ZIP."
+                $asset.name -cne $env:ASSET_NAME -or
+                [long]$asset.size -ne [long]$env:ASSET_SIZE -or
+                [string]$asset.digest -cne "sha256:$($env:ASSET_HASH.ToLowerInvariant())") {
+              throw "Uploaded release asset does not match the verified executable."
             }
-            if ((Get-FileHash -LiteralPath $ZipPath -Algorithm SHA256).Hash -cne $env:ZIP_HASH -or
-                (Get-Item -LiteralPath $ZipPath).Length -ne [long]$env:ZIP_SIZE) {
+            if ((Get-FileHash -LiteralPath $AssetPath -Algorithm SHA256).Hash -cne $env:ASSET_HASH -or
+                (Get-Item -LiteralPath $AssetPath).Length -ne [long]$env:ASSET_SIZE) {
               throw "Downloaded workflow artifact does not match build metadata."
             }
           }
 
-          $zip = Join-Path "release" $env:ZIP_NAME
+          $assetPath = Join-Path "release" $env:ASSET_NAME
           Assert-RemoteTag
-          if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -cne $env:ZIP_HASH -or
-              (Get-Item -LiteralPath $zip).Length -ne [long]$env:ZIP_SIZE) {
+          if ((Get-FileHash -LiteralPath $assetPath -Algorithm SHA256).Hash -cne $env:ASSET_HASH -or
+              (Get-Item -LiteralPath $assetPath).Length -ne [long]$env:ASSET_SIZE) {
             throw "Downloaded workflow artifact does not match build metadata."
           }
           $notesPath = Join-Path $env:RUNNER_TEMP "release-notes.md"
           [IO.File]::WriteAllLines($notesPath, @(
-            "## Instalacao",
+            "## Como usar",
             "",
-            "1. Baixe e extraia ``$env:ZIP_NAME``.",
-            "2. Desligue temporariamente o Smart App Control pela interface Seguranca do Windows.",
-            "3. Se houver uma versao anterior, restaure o Discord pelo manager e desinstale-a.",
-            "4. Execute ``Install-GoLiveBypassSafe.bat`` sem elevacao.",
-            "5. Ligue novamente o Smart App Control depois da confirmacao de sucesso.",
+            "1. Baixe **``ShareCordBR.exe``** abaixo (executável único portátil para Windows x64 — não precisa instalar nem extrair nada).",
+            "2. Execute **``ShareCordBR.exe``** (o app abre sem privilégios; o Windows pede UAC apenas ao conectar o adaptador virtual Wintun).",
+            "3. Clique em **Entrar com Proton VPN (grátis)** ou arraste qualquer arquivo ``.conf`` WireGuard, escolha o Discord (``Normal``, ``Phoenix`` ou ``Ambos``), defina chamadas (``Direta BR`` ou ``Na VPN``) e clique em **Conectar**.",
             "",
-            "ZIP SHA-256: ``$env:ZIP_HASH``",
+            "## Verificação",
             "",
-            "A release e intencionalmente nao assinada. O controller recusa iniciar com o Smart App Control em Enforce ou Evaluation e preserva validacao por hashes, locks e rollback."
+            "- Arquivo: ``$env:ASSET_NAME``",
+            "- SHA-256: ``$env:ASSET_HASH``",
+            "",
+            "## Licença",
+            "",
+            "O **ShareCordBR** é distribuído sob licença **``MIT``**. O binário separado **``sing-box`` v1.14.10** (``GPL-3.0-or-later``, código-fonte em https://github.com/SagerNet/sing-box) é embutido compactado e extraído/verificado por SHA-256 em ``%LOCALAPPDATA%\ShareCordBR\bin\`` junto com ``SINGBOX_LICENSE``. Veja ``THIRD_PARTY_NOTICES.md`` para todos os créditos."
           ), [Text.Encoding]::UTF8)
 
           $existingJson = gh release view $env:RELEASE_TAG --repo $env:REPOSITORY --json databaseId,isDraft,isPrerelease,assets 2>$null
@@ -184,22 +202,22 @@ jobs:
           if ($viewExit -eq 0) {
             $release = $existingJson | ConvertFrom-Json
             if (-not $release.isDraft) {
-              Assert-ReleaseAsset $release $zip
-              Write-Host "Existing public release already matches the verified ZIP."
+              Assert-ReleaseAsset $release $assetPath
+              Write-Host "Existing public release already matches the verified executable."
               exit 0
             }
-            gh release edit $env:RELEASE_TAG --repo $env:REPOSITORY --draft --verify-tag --title "GoLiveBypass Safe $env:RELEASE_TAG" --notes-file $notesPath
+            gh release edit $env:RELEASE_TAG --repo $env:REPOSITORY --draft --verify-tag --title "$env:RELEASE_TITLE" --notes-file $notesPath
             if ($LASTEXITCODE -ne 0) {
               throw "Existing draft could not be refreshed."
             }
           } else {
-            gh release create $env:RELEASE_TAG --repo $env:REPOSITORY --draft --verify-tag --title "GoLiveBypass Safe $env:RELEASE_TAG" --notes-file $notesPath
+            gh release create $env:RELEASE_TAG --repo $env:REPOSITORY --draft --verify-tag --title "$env:RELEASE_TITLE" --notes-file $notesPath
             if ($LASTEXITCODE -ne 0) {
               throw "Draft release creation failed."
             }
           }
 
-          gh release upload $env:RELEASE_TAG $zip --repo $env:REPOSITORY --clobber
+          gh release upload $env:RELEASE_TAG $assetPath --repo $env:REPOSITORY --clobber
           if ($LASTEXITCODE -ne 0) {
             throw "Release asset upload failed."
           }
@@ -207,9 +225,9 @@ jobs:
           if (-not $release.isDraft) {
             throw "Release became public before verification completed."
           }
-          Assert-ReleaseAsset $release $zip
+          Assert-ReleaseAsset $release $assetPath
           Assert-RemoteTag
-          $published = gh api --method PATCH "repos/$env:REPOSITORY/releases/$($release.databaseId)" -F draft=false -f make_latest=legacy | ConvertFrom-Json
+          $published = gh api --method PATCH "repos/$env:REPOSITORY/releases/$($release.databaseId)" -F draft=false -f make_latest=true | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) {
             throw "Draft release could not be published."
           }
@@ -218,7 +236,7 @@ jobs:
           }
           try {
             Assert-RemoteTag
-            Assert-ReleaseAsset $published $zip
+            Assert-ReleaseAsset $published $assetPath
           } catch {
             $postPublishFailure = $_
             $redraftJson = gh api --method PATCH "repos/$env:REPOSITORY/releases/$($release.databaseId)" -F draft=true

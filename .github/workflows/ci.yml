@@ -4,7 +4,12 @@ on:
   push:
     branches:
       - main
+      - master
   pull_request:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -14,26 +19,45 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  verify:
+  windows-rust:
+    name: Build, Lint & Test (Windows x64)
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
-      - name: Check out source
+      - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download and verify sing-box runtime
+        shell: pwsh
+        run: |
+          & .\scripts\prepare-singbox.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Install Rust toolchain (1.99.1)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
-          persist-credentials: false
+          toolchain: 1.99.1
+          components: clippy, rustfmt
 
-      - name: Set up Node.js
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - name: Restore Rust build cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
-          node-version: 24.18.0
-          cache: npm
+          tool: nextest
 
-      - name: Pin npm
-        run: npm.cmd install --global npm@11.16.0
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
 
-      - name: Install locked dependencies
-        run: npm.cmd ci --strict-allow-scripts=true --dangerously-allow-all-scripts=false --ignore-scripts=false
+      - name: Run clippy with strict warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Verify
-        run: npm.cmd run verify
+      - name: Run clippy with embedded runtime feature
+        run: cargo clippy -p sharecord-br --features embed-runtime --all-targets -- -D warnings
+
+      - name: Run workspace test suite
+        run: cargo nextest run --workspace
+
+      - name: Build standalone release binary
+        run: cargo build --release -p sharecord-br --features embed-runtime

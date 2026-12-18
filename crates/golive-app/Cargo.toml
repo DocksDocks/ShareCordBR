@@ -1,0 +1,58 @@
+[package]
+name = "sharecord-br"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ShareCordBR — WireGuard split-tunnel for Discord and Discord Phoenix in Brazil"
+
+[[bin]]
+name = "sharecord-br"
+path = "src/main.rs"
+
+[features]
+default = []
+snap = ["rune/tooling"]
+embed-runtime = ["dep:flate2"]
+
+[dependencies]
+golive-core = { path = "../golive-core" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "4ce0eb7800e05c5a57cb05ca5437dd4ec06706e5", default-features = false, features = [
+    "full-runtime",
+    "a11y-tree",
+    "accessibility",
+    "desktop-shell",
+    "native-file-dialog",
+    "text-full",
+    "embedded-sans",
+    "cpu-boot",
+    "partial-damage",
+    "retained-paint",
+    "text-edit",
+    "uber-shaders",
+    "layer-effects",
+    "json",
+    "headless",
+    "png",
+] }
+serde_json = "1"
+zeroize = "1"
+flate2 = { version = "1", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.39"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-core = "0.62"
+
+[build-dependencies]
+flate2 = "1"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"

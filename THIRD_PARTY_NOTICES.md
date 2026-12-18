@@ -1,30 +1,49 @@
-# Third-party notices
+# Third-Party Notices
 
-## GoLiveBypass
+**ShareCordBR** (its Rust application code, UI, and scripts) is distributed under the terms of the **MIT License**. See [`LICENSE`](LICENSE) for the complete license text.
 
-This project is a modified implementation based on the architecture of GoLiveBypass:
+The separate child binary `sing-box.exe` (and its embedded `wintun.dll` driver) remains under its own upstream license listed below. In standalone single-file builds (`--features embed-runtime`), `sing-box.exe`, `singbox-manifest.json`, and `SINGBOX_LICENSE` are embedded compressed and extracted/SHA-256-verified into `%LOCALAPPDATA%\ShareCordBR\bin\`.
 
-- Source: https://github.com/bezumiya/GoLiveBypass
-- Audited base commit: `6af4a3c8a5178effcdeaf392b54e466b8a144753`
-- License: GNU General Public License v3
-- Modifications in this repository began on 2026-08-23.
+This project builds upon and interacts with the following third-party open-source projects:
 
-The complete GPLv3 text is in `LICENSE`.
+---
 
-## Tor Expert Bundle
+## Bundled Runtime Binary (Downloaded at Build / Release Time)
 
-The Windows package bundles selected files from Tor Expert Bundle 15.0.20, containing Tor 0.4.9.11.
+### sing-box (`v1.14.10`)
+- **Project**: [SagerNet/sing-box](https://github.com/SagerNet/sing-box)
+- **License**: GNU General Public License v3.0 or later (`GPL-3.0-or-later`) with exception notices included in upstream `LICENSE` (extracted as `SINGBOX_LICENSE` in `%LOCALAPPDATA%\ShareCordBR\bin\` and validated against [`vendor/singbox-manifest.json`](vendor/singbox-manifest.json)).
+- **Role**: Provides the WireGuard outbound, process-based routing (`auto_route`, `process_path`, `process_name`), IPv6 leak blocking, and TUN interface setup via embedded `wintun.dll`.
 
-- Source package: https://archive.torproject.org/tor-package-archive/torbrowser/15.0.20/tor-expert-bundle-windows-x86_64-15.0.20.tar.gz
-- Archive SHA-256: `d59bff934e3ad876e1623e24ae60c19aeea56f50178093b9f86fba230639f949`
-- Tor source: https://dist.torproject.org/tor-0.4.9.11.tar.gz
+### Wintun Driver (`wintun.dll`, embedded by `sing-tun`)
+- **Project**: [WireGuard / Wintun](https://www.wintun.net/) (WireGuard LLC)
+- **License**: GPLv2 / upstream prebuilt signed driver terms as redistributed inside upstream `sing-box` Windows binaries.
+- **Role**: Layer-3 Windows TUN virtual network adapter (`ShareCordBR`) created only while the tunnel daemon is active.
 
-The bundle's notices are packaged under `runtime/tor/docs/`, including `tor.txt`, `openssl.txt`, `libevent.txt`, and `zlib.txt`.
+---
 
-Tor is a trademark of The Tor Project, Inc. This project is not sponsored by, endorsed by, or affiliated with The Tor Project.
+## Core Rust Dependencies
 
-## Electron and Chromium
+### Rune UI Framework
+- **Project**: [anomalyco/rune](https://github.com/anomalyco/rune) (pinned rev `4ce0eb7800e05c5a57cb05ca5437dd4ec06706e5`)
+- **License**: Apache-2.0 / MIT (per upstream repository metadata)
+- **Role**: Native GPU-accelerated Rust UI toolkit, system tray integration, file picker dialogs, and headless snapshot rendering.
 
-The packaged application includes Electron and Chromium. Their license files are emitted by Electron's packaging tool in the application resources. Electron source and licensing information are available at https://github.com/electron/electron.
+### Standard Ecosystem & Cryptography Crates (`crates/golive-core` & `crates/golive-app`)
+- **`proton-srp`** ([ProtonMail/proton-crypto-rs](https://github.com/ProtonMail/proton-crypto-rs), rev `3f28b875d94da5e27743d53bab5978fec6e59239`) — MIT (Proton SRP-6a authentication protocol & signed modulus verification)
+- **`ed25519-dalek`** ([dalek-cryptography/curve25519-dalek](https://github.com/dalek-cryptography/curve25519-dalek)) — BSD-3-Clause
+- **`base64`**, **`getrandom`**, **`zeroize`**, **`serde` / `serde_json`**, **`sha2`**, **`windows-sys`**, **`windows`**, **`windows-core`**, **`webview2-com` / `webview2-com-sys`** — MIT OR Apache-2.0
+- **`winresource`** — MIT (Windows PE `.ico` and version metadata compilation)
+- **Lucide Icons (`settings`)** ([lucide-icons/lucide](https://github.com/lucide-icons/lucide)) — ISC (`settings` cogwheel SVG path geometry rendered in `crates/golive-app/src/ui.rs`)
+- **Microsoft Edge WebView2 Loader (`WebView2Loader.dll`)** — Microsoft WebView2 SDK redistributable loader used dynamically on Windows GNU builds when launching Proton human verification inside the native WebView2 container (see Microsoft WebView2 Runtime/SDK license terms)
 
-Production Electron capabilities are configured through Electron Builder's `@electron/fuses` integration. Version 2.1.3 is pinned for artifact readback; `@electron/fuses` is distributed under the MIT License: https://github.com/electron/fuses.
+---
+
+## Prior Art & Open-Source Inspiration
+
+Architectural design in ShareCordBR v1.0.0 incorporates lessons and comparative analysis from community open-source projects addressing Discord Go Live blocks in Brazil:
+
+- **`bezumiya/GoLiveBypass`** (GPL-3.0) — Process-scoped split-tunnel concept and Discord Go Live domain/route curation.
+- **`thomassolcia/DiscordGoLiveBypass`** (GPL-3.0) — Real-time log tailing approach to inject dynamic `/32` stream server routes while keeping voice traffic low-latency (`Voz Direta BR`).
+- **`noriskk7/ANPDies`** (GPL-3.0) — Wintun-based split-tunnel validation for Windows.
+- **`maiki74/GoLiveBypass-Sunbird`** (GPL-3.0) — Discovery patterns for Discord Phoenix / Sunbird / `DiscordDevelopment` executables and log locations.
