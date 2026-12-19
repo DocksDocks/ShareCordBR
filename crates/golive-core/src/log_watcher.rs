@@ -11,6 +11,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime};
 
 const STREAM_PENDING_TIMEOUT: Duration = Duration::from_secs(6);
+const CAMERA_COOLDOWN: Duration = Duration::from_secs(15);
 const BACKFILL_MAX_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_LINE_BYTES: usize = 64 * 1024;
 const READ_BUF_BYTES: usize = 16 * 1024;
@@ -20,18 +21,42 @@ const PHOENIX_TARGET_NEEDLES: &[&[u8]] = &[
     b"libdiscord::ops::voice",
     b"libdiscord_ops_voice::voice",
     b"discord_desktop_voice::voice::milestones",
+    b"discord_desktop_voice::voice::video",
     b"libdiscord::ops::go_live",
     b"libdiscord_gateway::voice_diag",
     b"dave::session",
     b"media_engine::conn",
     b"media_engine::transport",
+    b"media_engine::video::send",
+    b"media_engine::video::recv",
+    b"media_engine::video_rx",
+    b"media_engine::cameras",
     b"golive_diag",
+];
+
+const PHOENIX_NOISE_NEEDLES: &[&[u8]] = &[
+    b"[flight#",
+    b"video packet ssrc=",
+    b"decode plan changed",
+    b"video: view reported",
+    b"video: views sent",
+    b"set_codecs",
 ];
 
 fn phoenix_finders() -> &'static [memmem::Finder<'static>] {
     static FINDERS: OnceLock<Vec<memmem::Finder<'static>>> = OnceLock::new();
     FINDERS.get_or_init(|| {
         PHOENIX_TARGET_NEEDLES
+            .iter()
+            .map(memmem::Finder::new)
+            .collect()
+    })
+}
+
+fn phoenix_noise_finders() -> &'static [memmem::Finder<'static>] {
+    static FINDERS: OnceLock<Vec<memmem::Finder<'static>>> = OnceLock::new();
+    FINDERS.get_or_init(|| {
+        PHOENIX_NOISE_NEEDLES
             .iter()
             .map(memmem::Finder::new)
             .collect()
@@ -84,6 +109,16 @@ struct PhoenixFields<'a> {
     remote: Option<Cow<'a, str>>,
     #[serde(default)]
     limit_ms: Option<u64>,
+    #[serde(default)]
+    ssrc: Option<u32>,
+    #[serde(borrow, default)]
+    ssrcs: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    request: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    user: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    stream: Option<Cow<'a, str>>,
 }
 
 #[derive(Debug, Default)]
@@ -94,18 +129,29 @@ pub struct StreamSplitter {
     last_electron_voice_id: Option<String>,
     electron_streams: HashMap<String, IpAddr>,
     electron_voice: HashMap<String, IpAddr>,
+    electron_camera_users: BTreeSet<String>,
+    electron_self_camera_ids: BTreeSet<String>,
+    electron_camera_hold_until: Option<Instant>,
 
     phoenix_conn_kinds: HashMap<u64, ConnKind>,
     phoenix_conn_addrs: HashMap<u64, IpAddr>,
     phoenix_conn_owners: HashMap<u64, u32>,
     phoenix_streams: HashMap<u64, IpAddr>,
     phoenix_voice: HashMap<u64, IpAddr>,
+    phoenix_voice_ssrcs: HashMap<u64, u32>,
+    phoenix_camera_conns: BTreeSet<u64>,
+    phoenix_golive_video_streams: BTreeSet<String>,
+    phoenix_voice_video_streams: BTreeSet<String>,
+    phoenix_self_camera: bool,
+    phoenix_camera_hold_until: Option<Instant>,
 
     prefixes_dirty: bool,
     stream_count_dirty: bool,
+    camera_count_dirty: bool,
     media_dirty: bool,
     cached_prefixes: Vec<IpPrefix>,
     cached_stream_count: usize,
+    cached_camera_count: usize,
 }
 
 impl StreamSplitter {
@@ -119,6 +165,105 @@ impl StreamSplitter {
 
     pub fn has_active_voice(&self) -> bool {
         !self.electron_voice.is_empty() || !self.phoenix_voice.is_empty()
+    }
+
+    pub fn has_active_camera_hold(&self) -> bool {
+        self.electron_camera_hold_until.is_some() || self.phoenix_camera_hold_until.is_some()
+    }
+
+    fn electron_camera_active(&self) -> bool {
+        !self.electron_camera_users.is_empty() || !self.electron_self_camera_ids.is_empty()
+    }
+
+    fn is_electron_camera_routed(&self) -> bool {
+        self.electron_camera_active() || self.electron_camera_hold_until.is_some()
+    }
+
+    fn phoenix_camera_active(&self) -> bool {
+        !self.phoenix_camera_conns.is_empty()
+            || !self.phoenix_voice_video_streams.is_empty()
+            || self.phoenix_self_camera
+    }
+
+    fn is_phoenix_camera_routed(&self) -> bool {
+        self.phoenix_camera_active() || self.phoenix_camera_hold_until.is_some()
+    }
+
+    fn needs_media_fallback(&self) -> bool {
+        self.pending_since.is_some()
+            || (self.is_electron_camera_routed() && self.electron_voice.is_empty())
+            || (self.is_phoenix_camera_routed() && self.phoenix_voice.is_empty())
+    }
+
+    fn finish_electron_camera_change(
+        &mut self,
+        was_active: bool,
+        was_routed: bool,
+        now: Instant,
+        allow_hold: bool,
+    ) -> bool {
+        if self.electron_camera_active() {
+            self.electron_camera_hold_until = None;
+        } else if was_active && allow_hold {
+            self.electron_camera_hold_until = Some(now + CAMERA_COOLDOWN);
+        }
+        if self.is_electron_camera_routed() != was_routed {
+            self.prefixes_dirty = true;
+            self.camera_count_dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn finish_phoenix_camera_change(
+        &mut self,
+        was_active: bool,
+        was_routed: bool,
+        now: Instant,
+        allow_hold: bool,
+    ) -> bool {
+        if self.phoenix_camera_active() {
+            self.phoenix_camera_hold_until = None;
+        } else if was_active && allow_hold {
+            self.phoenix_camera_hold_until = Some(now + CAMERA_COOLDOWN);
+        }
+        if self.is_phoenix_camera_routed() != was_routed {
+            self.prefixes_dirty = true;
+            self.camera_count_dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn clear_electron_camera_state(&mut self) -> bool {
+        let was_routed = self.is_electron_camera_routed();
+        self.electron_camera_users.clear();
+        self.electron_self_camera_ids.clear();
+        self.electron_camera_hold_until = None;
+        if was_routed {
+            self.prefixes_dirty = true;
+            self.camera_count_dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn clear_phoenix_camera_state(&mut self) -> bool {
+        let was_routed = self.is_phoenix_camera_routed();
+        self.phoenix_camera_conns.clear();
+        self.phoenix_voice_video_streams.clear();
+        self.phoenix_self_camera = false;
+        self.phoenix_camera_hold_until = None;
+        if was_routed {
+            self.prefixes_dirty = true;
+            self.camera_count_dirty = true;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn take_media_dirty(&mut self) -> bool {
@@ -137,25 +282,79 @@ impl StreamSplitter {
         self.cached_stream_count
     }
 
+    pub fn cached_camera_count(&mut self) -> usize {
+        if self.camera_count_dirty {
+            self.cached_camera_count = self.active_camera_count();
+            self.camera_count_dirty = false;
+        }
+        self.cached_camera_count
+    }
+
+    pub fn active_camera_count(&self) -> usize {
+        let e_routed = self.is_electron_camera_routed();
+        let p_routed = self.is_phoenix_camera_routed();
+        if !e_routed && !p_routed {
+            return 0;
+        }
+        let mut seen: Vec<IpAddr> = Vec::with_capacity(
+            (if e_routed {
+                self.electron_voice.len()
+            } else {
+                0
+            }) + (if p_routed {
+                self.phoenix_voice.len()
+            } else {
+                0
+            }),
+        );
+        if e_routed {
+            for &ip in self.electron_voice.values() {
+                if !seen.contains(&ip) {
+                    seen.push(ip);
+                }
+            }
+        }
+        if p_routed {
+            for &ip in self.phoenix_voice.values() {
+                if !seen.contains(&ip) {
+                    seen.push(ip);
+                }
+            }
+        }
+        if seen.is_empty() { 1 } else { seen.len() }
+    }
+
+    /// Returns only direct-BR (non-camera-promoted) active voice server IPs.
     pub fn active_voice_ips(&self) -> Vec<IpAddr> {
         let mut out = Vec::with_capacity(self.electron_voice.len() + self.phoenix_voice.len());
-        for &ip in self
-            .electron_voice
-            .values()
-            .chain(self.phoenix_voice.values())
-        {
-            if !out.contains(&ip) {
-                out.push(ip);
+        if !self.is_electron_camera_routed() {
+            for &ip in self.electron_voice.values() {
+                if !out.contains(&ip) {
+                    out.push(ip);
+                }
+            }
+        }
+        if !self.is_phoenix_camera_routed() {
+            for &ip in self.phoenix_voice.values() {
+                if !out.contains(&ip) {
+                    out.push(ip);
+                }
             }
         }
         out
     }
 
-    /// Returns uncarved `MEDIA_PREFIXES` (when pending) + active stream `/32`/`/128`s for use
-    /// with `RouteController::sync_split`, which installs voice IPs as physical-NIC bypasses.
+    /// Returns uncarved `MEDIA_PREFIXES` (when pending or camera reconnecting) + active stream
+    /// and camera-promoted voice `/32`/`/128`s for use with `RouteController::sync_split`, which
+    /// installs remaining direct-BR voice IPs as physical-NIC bypasses.
     pub fn active_tun_prefixes_for_bypass(&self) -> Vec<IpPrefix> {
-        let mut out =
-            Vec::with_capacity(self.electron_streams.len() + self.phoenix_streams.len() + 4);
+        let mut out = Vec::with_capacity(
+            self.electron_streams.len()
+                + self.phoenix_streams.len()
+                + self.electron_voice.len()
+                + self.phoenix_voice.len()
+                + 4,
+        );
         for &ip in self
             .electron_streams
             .values()
@@ -163,7 +362,17 @@ impl StreamSplitter {
         {
             out.push(IpPrefix::from_ip(ip));
         }
-        if self.pending_since.is_some() {
+        if self.is_electron_camera_routed() {
+            for &ip in self.electron_voice.values() {
+                out.push(IpPrefix::from_ip(ip));
+            }
+        }
+        if self.is_phoenix_camera_routed() {
+            for &ip in self.phoenix_voice.values() {
+                out.push(IpPrefix::from_ip(ip));
+            }
+        }
+        if self.needs_media_fallback() {
             out.extend_from_slice(MEDIA_PREFIXES);
         }
         out.sort_unstable();
@@ -181,10 +390,13 @@ impl StreamSplitter {
             }
         }
         let mut changed = false;
+        let mut removed_voice = false;
         for conn in dead_conns {
             self.phoenix_conn_owners.remove(&conn);
             self.phoenix_conn_kinds.remove(&conn);
             self.phoenix_conn_addrs.remove(&conn);
+            self.phoenix_voice_ssrcs.remove(&conn);
+            let rc = self.phoenix_camera_conns.remove(&conn);
             let rs = self.phoenix_streams.remove(&conn).is_some();
             let rv = self.phoenix_voice.remove(&conn).is_some();
             if rs {
@@ -193,12 +405,23 @@ impl StreamSplitter {
                 self.media_dirty = true;
                 changed = true;
             }
-            if rv {
-                self.media_dirty = true;
-                if self.pending_since.is_some() {
-                    self.prefixes_dirty = true;
-                }
+            if rc {
+                self.prefixes_dirty = true;
+                self.camera_count_dirty = true;
                 changed = true;
+            }
+            if rv {
+                removed_voice = true;
+                self.media_dirty = true;
+                self.prefixes_dirty = true;
+                self.camera_count_dirty = true;
+                changed = true;
+            }
+        }
+        if removed_voice && self.phoenix_voice.is_empty() {
+            changed |= self.clear_phoenix_camera_state();
+            if self.phoenix_streams.is_empty() {
+                self.phoenix_golive_video_streams.clear();
             }
         }
         if changed {
@@ -216,19 +439,41 @@ impl StreamSplitter {
     }
 
     pub fn tick(&mut self, now: Instant) -> bool {
-        let Some(started) = self.pending_since else {
-            return false;
-        };
-        let timeout = if self.pending_timeout.is_zero() {
-            STREAM_PENDING_TIMEOUT
-        } else {
-            self.pending_timeout
-        };
-        if now.saturating_duration_since(started) < timeout {
-            return false;
+        let mut changed = false;
+        if let Some(started) = self.pending_since {
+            let timeout = if self.pending_timeout.is_zero() {
+                STREAM_PENDING_TIMEOUT
+            } else {
+                self.pending_timeout
+            };
+            if now.saturating_duration_since(started) >= timeout {
+                self.clear_pending();
+                changed = true;
+            }
         }
-        self.clear_pending();
-        self.recompute_if_dirty()
+        if self
+            .electron_camera_hold_until
+            .is_some_and(|until| now >= until)
+        {
+            self.electron_camera_hold_until = None;
+            self.prefixes_dirty = true;
+            self.camera_count_dirty = true;
+            changed = true;
+        }
+        if self
+            .phoenix_camera_hold_until
+            .is_some_and(|until| now >= until)
+        {
+            self.phoenix_camera_hold_until = None;
+            self.prefixes_dirty = true;
+            self.camera_count_dirty = true;
+            changed = true;
+        }
+        if changed {
+            self.recompute_if_dirty()
+        } else {
+            false
+        }
     }
 
     fn feed_bytes_mut(
@@ -244,7 +489,7 @@ impl StreamSplitter {
         }
 
         if trimmed[0] == b'{' {
-            if !bytes_match_phoenix_target(trimmed) {
+            if !bytes_match_phoenix_target(trimmed) || bytes_match_phoenix_noise(trimmed) {
                 return false;
             }
             let Ok(line) = std::str::from_utf8(trimmed) else {
@@ -342,8 +587,13 @@ impl StreamSplitter {
     }
 
     fn compute_active_prefixes(&self) -> Vec<IpPrefix> {
-        let mut out: Vec<IpPrefix> =
-            Vec::with_capacity(self.electron_streams.len() + self.phoenix_streams.len() + 8);
+        let mut out: Vec<IpPrefix> = Vec::with_capacity(
+            self.electron_streams.len()
+                + self.phoenix_streams.len()
+                + self.electron_voice.len()
+                + self.phoenix_voice.len()
+                + 8,
+        );
         for &ip in self
             .electron_streams
             .values()
@@ -351,8 +601,18 @@ impl StreamSplitter {
         {
             out.push(IpPrefix::from_ip(ip));
         }
+        if self.is_electron_camera_routed() {
+            for &ip in self.electron_voice.values() {
+                out.push(IpPrefix::from_ip(ip));
+            }
+        }
+        if self.is_phoenix_camera_routed() {
+            for &ip in self.phoenix_voice.values() {
+                out.push(IpPrefix::from_ip(ip));
+            }
+        }
 
-        if self.pending_since.is_some() {
+        if self.needs_media_fallback() {
             let voice_ips = self.active_voice_ips();
             out.extend(exclude_addrs(MEDIA_PREFIXES, &voice_ips));
         }
@@ -362,7 +622,14 @@ impl StreamSplitter {
         out
     }
 
-    fn destroy_electron_connection(&mut self, id: &str, kind: ConnKind) -> bool {
+    fn destroy_electron_connection(
+        &mut self,
+        id: &str,
+        kind: ConnKind,
+        explicit_destroy: bool,
+        now: Instant,
+        allow_hold: bool,
+    ) -> bool {
         match kind {
             ConnKind::Stream => {
                 let removed = self.electron_streams.remove(id).is_some();
@@ -384,19 +651,49 @@ impl StreamSplitter {
                 removed || removed_q || was_pending
             }
             ConnKind::Voice => {
+                let was_active = self.electron_camera_active();
+                let was_routed = self.is_electron_camera_routed();
                 let removed = self.electron_voice.remove(id).is_some();
                 let removed_q = if !removed {
                     self.electron_voice.remove("?").is_some()
                 } else {
                     false
                 };
+                let mut changed = removed || removed_q;
+                if explicit_destroy {
+                    self.electron_self_camera_ids.remove(id);
+                    if self.electron_voice.is_empty() {
+                        changed |= self.clear_electron_camera_state();
+                    } else {
+                        changed |= self
+                            .finish_electron_camera_change(was_active, was_routed, now, allow_hold);
+                    }
+                } else if was_routed {
+                    let cleared_sets = !self.electron_camera_users.is_empty()
+                        || !self.electron_self_camera_ids.is_empty();
+                    self.electron_camera_users.clear();
+                    self.electron_self_camera_ids.clear();
+                    if allow_hold
+                        && (removed
+                            || removed_q
+                            || was_active
+                            || self.electron_camera_hold_until.is_none())
+                    {
+                        self.electron_camera_hold_until = Some(now + CAMERA_COOLDOWN);
+                    }
+                    if removed || removed_q || was_active || cleared_sets {
+                        self.prefixes_dirty = true;
+                        self.camera_count_dirty = true;
+                        changed = true;
+                    }
+                }
                 if removed || removed_q {
                     self.media_dirty = true;
-                    if self.pending_since.is_some() {
+                    if self.needs_media_fallback() {
                         self.prefixes_dirty = true;
                     }
                 }
-                removed || removed_q
+                changed
             }
         }
     }
@@ -409,11 +706,12 @@ impl StreamSplitter {
             let had_streams = !self.electron_streams.is_empty();
             let had_voice = !self.electron_voice.is_empty();
             let had_pending = self.pending_since.is_some() || !self.pending_electron_ids.is_empty();
+            let had_camera = self.clear_electron_camera_state();
             self.electron_streams.clear();
             self.electron_voice.clear();
             self.last_electron_voice_id = None;
             self.clear_pending();
-            if had_streams || had_voice || had_pending {
+            if had_streams || had_voice || had_pending || had_camera {
                 self.prefixes_dirty = true;
                 self.stream_count_dirty = true;
                 self.media_dirty = true;
@@ -426,6 +724,22 @@ impl StreamSplitter {
             let was_pending = self.pending_since.is_some();
             self.arm_pending(now, None, allow_pending_arm);
             return !was_pending && self.pending_since.is_some();
+        }
+
+        if let Some((uid, has_video)) = parse_electron_voice_user_camera(line) {
+            let was_active = self.electron_camera_active();
+            let was_routed = self.is_electron_camera_routed();
+            if has_video {
+                self.electron_camera_users.insert(uid.to_owned());
+            } else {
+                self.electron_camera_users.remove(uid);
+            }
+            return self.finish_electron_camera_change(
+                was_active,
+                was_routed,
+                now,
+                allow_pending_arm,
+            );
         }
 
         if let Some((kind, addr_token)) = parse_electron_creating_connection(line) {
@@ -464,7 +778,10 @@ impl StreamSplitter {
                         };
                         if changed {
                             self.media_dirty = true;
-                            if self.pending_since.is_some() {
+                            if self.is_electron_camera_routed() {
+                                self.prefixes_dirty = true;
+                                self.camera_count_dirty = true;
+                            } else if self.needs_media_fallback() {
                                 self.prefixes_dirty = true;
                             }
                         }
@@ -538,7 +855,10 @@ impl StreamSplitter {
                             };
                             if changed || removed_q {
                                 self.media_dirty = true;
-                                if self.pending_since.is_some() {
+                                if self.is_electron_camera_routed() {
+                                    self.prefixes_dirty = true;
+                                    self.camera_count_dirty = true;
+                                } else if self.needs_media_fallback() {
                                     self.prefixes_dirty = true;
                                 }
                             }
@@ -546,9 +866,26 @@ impl StreamSplitter {
                         }
                     }
                 }
-            } else if rest.starts_with("Destroy RTCConnection") || rest.contains("=> DISCONNECTED")
+            } else if kind == ConnKind::Voice
+                && let Some(json) = rest.strip_prefix("Remote media sink wants: ")
             {
-                return self.destroy_electron_connection(id, kind);
+                let was_active = self.electron_camera_active();
+                let was_routed = self.is_electron_camera_routed();
+                if sink_wants_has_video_ssrc(json) {
+                    self.electron_self_camera_ids.insert(id.to_owned());
+                } else {
+                    self.electron_self_camera_ids.remove(id);
+                }
+                return self.finish_electron_camera_change(
+                    was_active,
+                    was_routed,
+                    now,
+                    allow_pending_arm,
+                );
+            } else if rest.starts_with("Destroy RTCConnection") {
+                return self.destroy_electron_connection(id, kind, true, now, allow_pending_arm);
+            } else if rest.contains("=> DISCONNECTED") {
+                return self.destroy_electron_connection(id, kind, false, now, allow_pending_arm);
             }
         }
         false
@@ -578,6 +915,17 @@ impl StreamSplitter {
                     let was_pending = self.pending_since.is_some();
                     self.arm_pending(now, None, allow_pending_arm);
                     return !was_pending && self.pending_since.is_some();
+                } else if message == "voice: call ended" {
+                    let ctx = fields.and_then(|f| f.context.as_deref());
+                    if ctx == Some("default") {
+                        let cleared = self.clear_phoenix_camera_state();
+                        if self.phoenix_streams.is_empty() {
+                            self.phoenix_golive_video_streams.clear();
+                        }
+                        return cleared;
+                    } else if ctx == Some("stream") && self.phoenix_streams.is_empty() {
+                        self.phoenix_golive_video_streams.clear();
+                    }
                 }
             }
             "libdiscord_ops_voice::voice" => {
@@ -585,6 +933,12 @@ impl StreamSplitter {
                     let was_pending = self.pending_since.is_some();
                     self.arm_pending(now, None, allow_pending_arm);
                     return !was_pending && self.pending_since.is_some();
+                } else if message == "voice: left" {
+                    let cleared = self.clear_phoenix_camera_state();
+                    if self.phoenix_streams.is_empty() {
+                        self.phoenix_golive_video_streams.clear();
+                    }
+                    return cleared;
                 }
             }
             "discord_desktop_voice::voice::milestones" => {
@@ -598,6 +952,52 @@ impl StreamSplitter {
                         let was_pending = self.pending_since.is_some();
                         self.arm_pending(now, None, allow_pending_arm);
                         return !was_pending && self.pending_since.is_some();
+                    }
+                }
+            }
+            "discord_desktop_voice::voice::video" => {
+                if let Some(f) = fields
+                    && let Some(stream) = f.stream.as_deref()
+                {
+                    if message == "video: stream announced"
+                        && let Some(kind) = f.kind.as_deref()
+                    {
+                        if kind == "GoLive" {
+                            let was_active = self.phoenix_camera_active();
+                            let was_routed = self.is_phoenix_camera_routed();
+                            self.phoenix_voice_video_streams.remove(stream);
+                            self.phoenix_golive_video_streams.insert(stream.to_owned());
+                            return self.finish_phoenix_camera_change(
+                                was_active,
+                                was_routed,
+                                now,
+                                allow_pending_arm,
+                            );
+                        } else {
+                            let was_active = self.phoenix_camera_active();
+                            let was_routed = self.is_phoenix_camera_routed();
+                            self.phoenix_golive_video_streams.remove(stream);
+                            self.phoenix_voice_video_streams.insert(stream.to_owned());
+                            return self.finish_phoenix_camera_change(
+                                was_active,
+                                was_routed,
+                                now,
+                                allow_pending_arm,
+                            );
+                        }
+                    } else if message.contains("stream removed")
+                        || message.contains("stream stopped")
+                    {
+                        let was_active = self.phoenix_camera_active();
+                        let was_routed = self.is_phoenix_camera_routed();
+                        self.phoenix_golive_video_streams.remove(stream);
+                        self.phoenix_voice_video_streams.remove(stream);
+                        return self.finish_phoenix_camera_change(
+                            was_active,
+                            was_routed,
+                            now,
+                            allow_pending_arm,
+                        );
                     }
                 }
             }
@@ -665,6 +1065,9 @@ impl StreamSplitter {
                     if let Some(pid) = owner_pid {
                         self.phoenix_conn_owners.insert(conn, pid);
                     }
+                    if let Some(ssrc) = f.ssrc {
+                        self.phoenix_voice_ssrcs.insert(conn, ssrc);
+                    }
                     let raw_addr = f.server.as_deref().or(f.remote.as_deref()).unwrap_or("");
                     if let Some(ip) = parse_ip_port(raw_addr)
                         && is_public_routable(ip)
@@ -694,7 +1097,11 @@ impl StreamSplitter {
                                         if rs {
                                             self.stream_count_dirty = true;
                                             self.prefixes_dirty = true;
-                                        } else if self.pending_since.is_some() {
+                                        }
+                                        if self.is_phoenix_camera_routed() {
+                                            self.prefixes_dirty = true;
+                                            self.camera_count_dirty = true;
+                                        } else if self.needs_media_fallback() {
                                             self.prefixes_dirty = true;
                                         }
                                     }
@@ -702,6 +1109,112 @@ impl StreamSplitter {
                                 }
                             }
                         }
+                    }
+                }
+            }
+            "media_engine::video::send" => {
+                if message == "keyframe-decision: send engine"
+                    && let Some(f) = fields
+                    && f.request.as_deref() == Some("broadcast_start")
+                    && let Some(ssrc) = f.ssrc
+                {
+                    let matched: Vec<u64> =
+                        self.phoenix_conn_kinds
+                            .iter()
+                            .filter_map(|(&conn, &kind)| {
+                                (kind == ConnKind::Voice
+                                    && self.phoenix_voice_ssrcs.get(&conn).is_some_and(
+                                        |&audio_ssrc| ssrc == audio_ssrc.saturating_add(1),
+                                    ))
+                                .then_some(conn)
+                            })
+                            .collect();
+                    if !matched.is_empty() {
+                        let was_active = self.phoenix_camera_active();
+                        let was_routed = self.is_phoenix_camera_routed();
+                        for conn in matched {
+                            self.phoenix_camera_conns.insert(conn);
+                        }
+                        return self.finish_phoenix_camera_change(
+                            was_active,
+                            was_routed,
+                            now,
+                            allow_pending_arm,
+                        );
+                    }
+                }
+            }
+            "media_engine::video::recv" => {
+                if message.starts_with("video receive: stream opened")
+                    && self.phoenix_streams.is_empty()
+                    && !self.phoenix_voice.is_empty()
+                    && let Some(f) = fields
+                    && let Some(key) = f.stream.as_deref().or(f.user.as_deref())
+                    && !self.phoenix_golive_video_streams.contains(key)
+                {
+                    let was_active = self.phoenix_camera_active();
+                    let was_routed = self.is_phoenix_camera_routed();
+                    self.phoenix_voice_video_streams.insert(key.to_owned());
+                    return self.finish_phoenix_camera_change(
+                        was_active,
+                        was_routed,
+                        now,
+                        allow_pending_arm,
+                    );
+                }
+            }
+            "media_engine::video_rx" => {
+                if message.starts_with("video disabled")
+                    && let Some(f) = fields
+                {
+                    let user = f.user.as_deref();
+                    let ssrcs = f
+                        .ssrcs
+                        .as_deref()
+                        .map(parse_ascii_ssrc_list)
+                        .unwrap_or_default();
+                    let should_drop = |entry: &str| {
+                        user.is_some_and(|u| entry == u)
+                            || ssrcs.iter().any(|s| {
+                                entry == *s
+                                    || entry
+                                        .strip_suffix(s.as_str())
+                                        .is_some_and(|pre| pre.ends_with('-'))
+                            })
+                    };
+                    let was_active = self.phoenix_camera_active();
+                    let was_routed = self.is_phoenix_camera_routed();
+                    self.phoenix_voice_video_streams.retain(|e| !should_drop(e));
+                    self.phoenix_golive_video_streams
+                        .retain(|e| !should_drop(e));
+                    return self.finish_phoenix_camera_change(
+                        was_active,
+                        was_routed,
+                        now,
+                        allow_pending_arm,
+                    );
+                }
+            }
+            "media_engine::cameras" => {
+                if !message.contains("cameras: camera-mf") && !self.phoenix_voice.is_empty() {
+                    let msg_lower = message.to_ascii_lowercase();
+                    let is_stop = msg_lower.contains("stop") || msg_lower.contains("close");
+                    let is_start = (msg_lower.contains("start")
+                        || msg_lower.contains("open")
+                        || msg_lower.contains("capture"))
+                        && !is_stop
+                        && !msg_lower.contains("fail")
+                        && !msg_lower.contains("error");
+                    if is_stop || is_start {
+                        let was_active = self.phoenix_camera_active();
+                        let was_routed = self.is_phoenix_camera_routed();
+                        self.phoenix_self_camera = is_start;
+                        return self.finish_phoenix_camera_change(
+                            was_active,
+                            was_routed,
+                            now,
+                            allow_pending_arm,
+                        );
                     }
                 }
             }
@@ -716,12 +1229,24 @@ impl StreamSplitter {
                 }
             }
             "media_engine::transport" => {
+                if message == "media transport ready" {
+                    if let Some(f) = fields
+                        && let (Some(conn), Some(ssrc)) = (f.connection, f.ssrc)
+                    {
+                        self.phoenix_voice_ssrcs.insert(conn, ssrc);
+                    }
+                    return false;
+                }
                 if message == "media transport closed"
                     && let Some(conn) = fields.and_then(|f| f.connection)
                 {
+                    let was_active = self.phoenix_camera_active();
+                    let was_routed = self.is_phoenix_camera_routed();
                     self.phoenix_conn_owners.remove(&conn);
                     let removed_kind = self.phoenix_conn_kinds.remove(&conn);
                     self.phoenix_conn_addrs.remove(&conn);
+                    self.phoenix_voice_ssrcs.remove(&conn);
+                    let rc = self.phoenix_camera_conns.remove(&conn);
                     let rs = self.phoenix_streams.remove(&conn).is_some();
                     let rv = self.phoenix_voice.remove(&conn).is_some();
                     let mut changed = false;
@@ -731,9 +1256,24 @@ impl StreamSplitter {
                         self.media_dirty = true;
                         changed = true;
                     }
+                    if rc {
+                        self.prefixes_dirty = true;
+                        self.camera_count_dirty = true;
+                        changed = true;
+                    }
                     if rv {
                         self.media_dirty = true;
-                        if self.pending_since.is_some() {
+                        if was_routed {
+                            if self.phoenix_voice.is_empty() && allow_pending_arm {
+                                self.phoenix_voice_video_streams.clear();
+                                self.phoenix_self_camera = false;
+                                if was_active || self.phoenix_camera_hold_until.is_none() {
+                                    self.phoenix_camera_hold_until = Some(now + CAMERA_COOLDOWN);
+                                }
+                            }
+                            self.prefixes_dirty = true;
+                            self.camera_count_dirty = true;
+                        } else if self.needs_media_fallback() {
                             self.prefixes_dirty = true;
                         }
                         changed = true;
@@ -778,7 +1318,11 @@ impl StreamSplitter {
                         if rs {
                             self.stream_count_dirty = true;
                             self.prefixes_dirty = true;
-                        } else if self.pending_since.is_some() {
+                        }
+                        if self.is_phoenix_camera_routed() {
+                            self.prefixes_dirty = true;
+                            self.camera_count_dirty = true;
+                        } else if self.needs_media_fallback() {
                             self.prefixes_dirty = true;
                         }
                     }
@@ -812,6 +1356,104 @@ fn trim_ascii_bytes(mut s: &[u8]) -> &[u8] {
 #[inline]
 fn bytes_match_phoenix_target(line: &[u8]) -> bool {
     phoenix_finders().iter().any(|f| f.find(line).is_some())
+}
+
+#[inline]
+fn bytes_match_phoenix_noise(line: &[u8]) -> bool {
+    phoenix_noise_finders()
+        .iter()
+        .any(|f| f.find(line).is_some())
+}
+
+fn parse_electron_voice_user_camera(line: &str) -> Option<(&str, bool)> {
+    const MARKER: &str = "[Connection(default)] ";
+    let start = line.find(MARKER)?;
+    let rest = &line[start + MARKER.len()..];
+    if let Some(after_create) = rest.strip_prefix("Creating user: ") {
+        let uid = after_create.split_whitespace().next()?;
+        let (_, video_ssrcs) = after_create.split_once(" and video SSRCs:")?;
+        let has_video = video_ssrcs.bytes().any(|b| b.is_ascii_digit());
+        return Some((uid, has_video));
+    }
+    if let Some(after_rm) = rest
+        .strip_prefix("Removing user: ")
+        .or_else(|| rest.strip_prefix("Destroying user: "))
+    {
+        let uid = after_rm.split_whitespace().next()?;
+        return Some((uid, false));
+    }
+    None
+}
+
+/// Returns `true` when the top-level JSON object in `Remote media sink wants:` contains a
+/// numeric SSRC key (e.g. `"9200":0`), ignoring nested maps such as `"pixelCounts":{"6409":0}`.
+fn sink_wants_has_video_ssrc(json: &str) -> bool {
+    let bytes = json.as_bytes();
+    let mut i = 0;
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut string_start: Option<usize> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+                if let Some(start) = string_start.take()
+                    && depth == 1
+                {
+                    let mut j = i + 1;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b':' {
+                        let key = &bytes[start..i];
+                        if !key.is_empty() && key.iter().all(|c| c.is_ascii_digit()) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'{' => depth += 1,
+            b'}' => depth = depth.saturating_sub(1),
+            b'"' => {
+                in_string = true;
+                if depth == 1 {
+                    string_start = Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+fn parse_ascii_ssrc_list(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            out.push(raw[start..i].to_owned());
+        } else {
+            i += 1;
+        }
+    }
+    out
 }
 
 #[inline]
@@ -993,10 +1635,14 @@ impl DualLogTailer {
         };
         tailer.refresh_paths(true, Some(splitter));
         splitter.clear_pending();
+        splitter.electron_camera_hold_until = None;
+        splitter.phoenix_camera_hold_until = None;
         splitter.cached_prefixes = splitter.compute_active_prefixes();
         splitter.prefixes_dirty = false;
         splitter.cached_stream_count = splitter.active_stream_count();
         splitter.stream_count_dirty = false;
+        splitter.cached_camera_count = splitter.active_camera_count();
+        splitter.camera_count_dirty = false;
         tailer
     }
 
@@ -1763,5 +2409,267 @@ mod tests {
             assert!(!s.has_active_voice());
             assert!(s.active_prefixes(t0).is_empty());
         }
+    }
+
+    #[test]
+    fn electron_remote_camera_promotes_voice_and_returns_after_cooldown() {
+        let mut s = StreamSplitter::new();
+        let t0 = Instant::now();
+        let voice_ip: IpAddr = "104.29.151.12".parse().unwrap();
+
+        s.feed_line(
+            "[2026-12-19 17:00:02.308] [info] [Connection(default)] Creating connection to 104.29.151.12:19301 with audio ssrc: 9199",
+            t0,
+        );
+        s.feed_line(
+            "[2026-12-19 17:00:02.361] [info] [RTCConnection(155, default)] RTC connected to media server: 104.29.151.12:19301",
+            t0,
+        );
+        assert_eq!(s.active_voice_ips(), vec![voice_ip]);
+        assert!(s.active_prefixes(t0).is_empty());
+        assert_eq!(s.cached_camera_count(), 0);
+
+        // Remote user turns camera on: voice IP immediately promoted to VPN.
+        assert!(s.feed_line(
+            "[2026-12-19 17:00:34.141] [info] [Connection(default)] Creating user: 181832483984244736 with audio SSRC: 9190 and video SSRCs: 9191",
+            t0,
+        ));
+        assert!(s.active_voice_ips().is_empty());
+        assert_eq!(
+            s.active_prefixes(t0),
+            vec![IpPrefix::parse("104.29.151.12/32").unwrap()]
+        );
+        assert_eq!(
+            s.active_tun_prefixes_for_bypass(),
+            vec![IpPrefix::parse("104.29.151.12/32").unwrap()]
+        );
+        assert_eq!(s.cached_camera_count(), 1);
+
+        // Stream user updates must never affect voice camera state.
+        assert!(!s.feed_line(
+            "[2026-12-19 17:00:35.000] [info] [Connection(stream)] Creating user: 310456318186225665 with audio SSRC: 2141 and video SSRCs: 2142",
+            t0,
+        ));
+
+        // Remote user turns camera off: 15s hold prevents flapping.
+        assert!(!s.feed_line(
+            "[2026-12-19 17:00:42.204] [info] [Connection(default)] Creating user: 181832483984244736 with audio SSRC: 9190 and video SSRCs: ",
+            t0,
+        ));
+        assert!(s.has_active_camera_hold());
+        assert!(!s.tick(t0 + Duration::from_secs(10)));
+        assert_eq!(
+            s.active_prefixes(t0 + Duration::from_secs(10)),
+            vec![IpPrefix::parse("104.29.151.12/32").unwrap()]
+        );
+
+        // After cooldown expires, voice returns to BR direct.
+        assert!(s.tick(t0 + Duration::from_secs(16)));
+        assert!(!s.has_active_camera_hold());
+        assert_eq!(s.active_voice_ips(), vec![voice_ip]);
+        assert!(s.active_prefixes(t0 + Duration::from_secs(16)).is_empty());
+        assert_eq!(s.cached_camera_count(), 0);
+    }
+
+    #[test]
+    fn electron_local_camera_sink_wants_and_transient_reconnect_hold() {
+        let mut s = StreamSplitter::new();
+        let t0 = Instant::now();
+        let voice_ip: IpAddr = "104.29.151.12".parse().unwrap();
+        let reconnect_ip: IpAddr = "104.29.151.88".parse().unwrap();
+
+        assert!(!sink_wants_has_video_ssrc(r#"{"any":100}"#));
+        assert!(!sink_wants_has_video_ssrc(
+            r#"{"pixelCounts":{"6409":0},"any":100}"#
+        ));
+        assert!(sink_wants_has_video_ssrc(r#"{"9200":0,"any":100}"#));
+        assert!(sink_wants_has_video_ssrc(
+            r#"{"9200":100,"pixelCounts":{"9200":208887},"any":100}"#
+        ));
+
+        s.feed_line(
+            "[2026-12-19 17:00:02.361] [info] [RTCConnection(155, default)] RTC connected to media server: 104.29.151.12:19301",
+            t0,
+        );
+        assert_eq!(s.active_voice_ips(), vec![voice_ip]);
+
+        // Local camera turns on.
+        assert!(s.feed_line(
+            r#"[2026-12-19 17:00:22.918] [info] [RTCConnection(155, default)] Remote media sink wants: {"9200":0,"any":100}"#,
+            t0,
+        ));
+        assert_eq!(
+            s.active_prefixes(t0),
+            vec![IpPrefix::parse("104.29.151.12/32").unwrap()]
+        );
+
+        // Transient DISCONNECTED keeps VPN routed via MEDIA_PREFIXES fallback so reconnect never bounces to BR.
+        assert!(s.feed_line(
+            "[2026-12-19 17:00:23.100] [info] [RTCConnection(155, default)] RTC_CONNECTED => DISCONNECTED",
+            t0 + Duration::from_millis(200),
+        ));
+        assert!(s.has_active_camera_hold());
+        assert!(s.active_voice_ips().is_empty());
+        assert!(
+            s.active_prefixes(t0 + Duration::from_millis(200))
+                .iter()
+                .any(|p| p.contains(reconnect_ip))
+        );
+        assert_eq!(s.cached_camera_count(), 1);
+
+        // Reconnected voice IP routes immediately through VPN instead of BR direct.
+        assert!(s.feed_line(
+            "[2026-12-19 17:00:23.600] [info] [Connection(default)] Creating connection to 104.29.151.88:19301 with audio ssrc: 9205",
+            t0 + Duration::from_millis(700),
+        ));
+        assert!(s.active_voice_ips().is_empty());
+        assert_eq!(
+            s.active_prefixes(t0 + Duration::from_millis(700)),
+            vec![IpPrefix::parse("104.29.151.88/32").unwrap()]
+        );
+
+        // Explicit Destroy RTCConnection followed by trailing => DISCONNECTED clears hold immediately.
+        assert!(s.feed_line(
+            "[2026-12-19 17:00:30.000] [info] [RTCConnection(155, default)] Destroy RTCConnection",
+            t0 + Duration::from_secs(7),
+        ));
+        assert!(!s.has_active_camera_hold());
+        assert!(!s.feed_line(
+            "[2026-12-19 17:00:30.003] [info] [RTCConnection(155, default)] RTC_DISCONNECTED => DISCONNECTED",
+            t0 + Duration::from_secs(7),
+        ));
+        assert!(!s.has_active_camera_hold());
+        assert_eq!(s.cached_camera_count(), 0);
+        assert!(s.active_prefixes(t0 + Duration::from_secs(7)).is_empty());
+
+        // Next audio-only call starts directly on Brazil IP.
+        s.feed_line(
+            "[2026-12-19 17:00:35.000] [info] [RTCConnection(156, default)] RTC connected to media server: 104.29.151.99:19301",
+            t0 + Duration::from_secs(12),
+        );
+        assert_eq!(
+            s.active_voice_ips(),
+            vec!["104.29.151.99".parse::<IpAddr>().unwrap()]
+        );
+        assert!(s.active_prefixes(t0 + Duration::from_secs(12)).is_empty());
+    }
+
+    #[test]
+    fn electron_backfill_does_not_arm_stale_camera_hold() {
+        let dir = std::env::temp_dir().join(format!(
+            "sharecord-log-cam-backfill-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("renderer_js.log");
+        let content = concat!(
+            "[2026-12-19 17:00:02.361] [info] [RTCConnection(155, default)] RTC connected to media server: 104.29.151.12:19301\n",
+            "[2026-12-19 17:00:34.141] [info] [Connection(default)] Creating user: 181832483984244736 with audio SSRC: 9190 and video SSRCs: 9191\n",
+            "[2026-12-19 17:00:42.204] [info] [Connection(default)] Creating user: 181832483984244736 with audio SSRC: 9190 and video SSRCs: \n",
+        );
+        fs::write(&log_path, content).unwrap();
+
+        let mut s = StreamSplitter::new();
+        let len = fs::metadata(&log_path).unwrap().len();
+        backfill_file(&log_path, len, &mut s, Instant::now(), None);
+        assert!(!s.has_active_camera_hold());
+        assert_eq!(
+            s.active_voice_ips(),
+            vec!["104.29.151.12".parse::<IpAddr>().unwrap()]
+        );
+        assert!(s.active_prefixes(Instant::now()).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phoenix_camera_promotes_voice_without_false_positive_on_golive() {
+        let mut s = StreamSplitter::new();
+        let t0 = Instant::now();
+        let voice_ip: IpAddr = "104.29.143.11".parse().unwrap();
+
+        s.feed_line(
+            r#"{"v":1,"target":"libdiscord_gateway::voice_diag","message":"voice diag","fields":{"event":"VOICE_SERVER_UPDATE","conn":1}}"#,
+            t0,
+        );
+        s.feed_line(
+            r#"{"v":1,"target":"media_engine::transport::lifecycle","message":"media transport: IP discovery done","fields":{"connection":1,"ssrc":9127,"server":"104.29.143.11:19304"}}"#,
+            t0,
+        );
+        // `new_encoder` on voice video SSRC fires on audio-only join and must NOT promote!
+        assert!(!s.feed_line(
+            r#"{"v":1,"target":"media_engine::video::send","message":"keyframe-decision: send engine","fields":{"ssrc":9128,"request":"new_encoder","outcome":"ordered","cause":"stream-start"}}"#,
+            t0,
+        ));
+        // Media Foundation probe must NOT promote!
+        assert!(!s.feed_line(
+            r#"{"v":1,"target":"media_engine::cameras","message":"cameras: camera-mf (Media Foundation)","fields":{}}"#,
+            t0,
+        ));
+        // Flight recorder replays must NOT mutate live state!
+        assert!(!s.feed_line(
+            r#"{"v":1,"target":"media_engine::video::send","message":"[flight#1] keyframe-decision: send engine ssrc=9128 request=broadcast_start","fields":{"flight":1}}"#,
+            t0,
+        ));
+        assert_eq!(s.active_voice_ips(), vec![voice_ip]);
+        assert!(s.active_prefixes(t0).is_empty());
+
+        // Go Live stream announcement + stream opened must NOT promote voice.
+        assert!(!s.feed_line(
+            r#"{"v":1,"target":"discord_desktop_voice::voice::video","message":"video: stream announced","fields":{"stream":"1-1992","kind":"GoLive"}}"#,
+            t0,
+        ));
+        assert!(!s.feed_line(
+            r#"{"v":1,"target":"media_engine::video::recv","message":"video receive: stream opened (first packet for this stream)","fields":{"user":"1136465956974104606","ssrc":1992,"stream":"1-1992"}}"#,
+            t0,
+        ));
+        assert_eq!(s.active_voice_ips(), vec![voice_ip]);
+        assert!(s.active_prefixes(t0).is_empty());
+
+        // Remote camera stream announcement promotes voice IP immediately.
+        assert!(s.feed_line(
+            r#"{"v":1,"target":"discord_desktop_voice::voice::video","message":"video: stream announced","fields":{"stream":"1-9191","kind":"Camera"}}"#,
+            t0,
+        ));
+        assert!(s.active_voice_ips().is_empty());
+        assert_eq!(
+            s.active_prefixes(t0),
+            vec![IpPrefix::parse("104.29.143.11/32").unwrap()]
+        );
+        assert_eq!(s.cached_camera_count(), 1);
+
+        // Camera disabled arms 15s hold and returns to BR once expired.
+        assert!(!s.feed_line(
+            r#"{"v":1,"target":"media_engine::video_rx","message":"video disabled past the decoder hold: streams and output released","fields":{"user":"181832483984244736","ssrcs":"[9191]"}}"#,
+            t0,
+        ));
+        assert!(s.has_active_camera_hold());
+        assert!(!s.tick(t0 + Duration::from_secs(10)));
+        assert!(s.tick(t0 + Duration::from_secs(16)));
+        assert_eq!(s.active_voice_ips(), vec![voice_ip]);
+        assert!(s.active_prefixes(t0 + Duration::from_secs(16)).is_empty());
+        assert_eq!(s.cached_camera_count(), 0);
+
+        // Local camera broadcast_start on voice audio_ssrc + 1 promotes voice IP.
+        assert!(s.feed_line(
+            r#"{"v":1,"target":"media_engine::video::send","message":"keyframe-decision: send engine","fields":{"ssrc":9128,"request":"broadcast_start","outcome":"ordered","cause":"stream-start"}}"#,
+            t0 + Duration::from_secs(20),
+        ));
+        assert_eq!(
+            s.active_prefixes(t0 + Duration::from_secs(20)),
+            vec![IpPrefix::parse("104.29.143.11/32").unwrap()]
+        );
+        assert_eq!(s.cached_camera_count(), 1);
+
+        // Explicit voice leave clears immediately without cooldown.
+        assert!(s.feed_line(
+            r#"{"v":1,"target":"libdiscord_ops_voice::voice","message":"voice: left","fields":{"reason":"User"}}"#,
+            t0 + Duration::from_secs(25),
+        ));
+        assert!(!s.has_active_camera_hold());
+        assert!(s.active_prefixes(t0 + Duration::from_secs(25)).is_empty());
+        assert_eq!(s.cached_camera_count(), 0);
     }
 }

@@ -513,6 +513,7 @@ impl AppState {
                 } else {
                     0
                 },
+                active_camera_routes: 0,
                 extra_media_routes: 0,
                 endpoint: "185.159.157.2:51820".into(),
                 error: None,
@@ -1420,16 +1421,19 @@ fn render_hero_card(s: &AppState, p: Palette, active: bool) -> El {
         let sub = match active_mode {
             RoutingMode::Full => Cow::Borrowed("Go Live, câmera e voz do Discord pela VPN"),
             RoutingMode::SplitVoiceBr => {
-                let streams = s
+                let (streams, cameras) = s
                     .daemon_status
                     .as_ref()
-                    .map_or(0, |d| d.active_stream_routes);
-                match streams {
-                    0 => Cow::Borrowed("Go Live pela VPN • Voz BR (use Na VPN para câmera)"),
-                    1 => Cow::Borrowed("Go Live pela VPN (1 stream ativa) • Voz no Brasil"),
-                    n => Cow::Owned(format!(
+                    .map_or((0, 0), |d| (d.active_stream_routes, d.active_camera_routes));
+                match (streams, cameras) {
+                    (0, 0) => Cow::Borrowed("Go Live e câmera na VPN • Voz direta no Brasil"),
+                    (0, _) => Cow::Borrowed("Câmera ativa pela VPN"),
+                    (1, 0) => Cow::Borrowed("Go Live pela VPN (1 stream ativa) • Voz no Brasil"),
+                    (n, 0) => Cow::Owned(format!(
                         "Go Live pela VPN ({n} streams ativas) • Voz no Brasil"
                     )),
+                    (1, _) => Cow::Borrowed("Go Live (1 stream) e câmera pela VPN"),
+                    (n, _) => Cow::Owned(format!("Go Live ({n} streams) e câmera pela VPN")),
                 }
             }
         };
@@ -1945,7 +1949,7 @@ fn render_settings_card(s: &AppState, p: Palette, dark: bool, scale: f32) -> El 
 
             let voice_desc = match s.settings.routing_mode {
                 RoutingMode::Full => "Go Live, câmera e voz pela VPN",
-                RoutingMode::SplitVoiceBr => "Só Go Live na VPN • Voz BR (sem câmera)",
+                RoutingMode::SplitVoiceBr => "Voz BR • Move p/ VPN ao ligar câmera ou tela",
             };
 
             let voice_row = row()
@@ -5217,6 +5221,7 @@ mod tests {
             run_id: String::new(),
             mode: "split".into(),
             active_stream_routes: 0,
+            active_camera_routes: 0,
             extra_media_routes: 0,
             endpoint: "185.159.157.2:51820".into(),
             error: None,
@@ -5264,6 +5269,31 @@ mod tests {
         let mut rt = Runtime::new(state, view, (500.0, 610.0), env);
         rt.frame(0.0);
         rt.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn active_split_scene_with_camera_route_renders_cleanly() {
+        rune::ensure_el_hooks();
+        let env = Env {
+            system_dark: true,
+            scale: 1.5,
+        };
+        let mut state = AppState::for_scene("active-split");
+        state
+            .daemon_status
+            .as_mut()
+            .expect("active daemon status")
+            .active_camera_routes = 1;
+        let mut rt = Runtime::new(state, view, (500.0, 610.0), env);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state
+                .daemon_status
+                .as_ref()
+                .map(|d| d.active_camera_routes),
+            Some(1)
+        );
     }
 
     #[test]

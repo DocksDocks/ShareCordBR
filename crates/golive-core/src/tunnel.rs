@@ -50,6 +50,8 @@ pub struct DaemonStatus {
     pub mode: String,
     pub active_stream_routes: usize,
     #[serde(default)]
+    pub active_camera_routes: usize,
+    #[serde(default)]
     pub extra_media_routes: usize,
     pub endpoint: String,
     pub error: Option<String>,
@@ -338,6 +340,7 @@ fn make_status(
         run_id,
         mode,
         active_stream_routes,
+        active_camera_routes: 0,
         extra_media_routes,
         endpoint,
         error,
@@ -2698,13 +2701,18 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
 
     let fib_start = Instant::now();
     if args.mode == RoutingMode::SplitVoiceBr {
+        let mut initial_desired: Vec<IpPrefix> = Vec::with_capacity(base_split_routes.len() + 32);
+        initial_desired.extend_from_slice(&base_split_routes);
+        let dynamic = splitter.active_tun_prefixes_for_bypass();
+        extend_excluding_peer_ip(&mut initial_desired, &dynamic, peer_ip);
+
         let mut bypass_now = base_bypass_ips.clone();
         for vip in splitter.active_voice_ips() {
             if !bypass_now.contains(&vip) {
                 bypass_now.push(vip);
             }
         }
-        if let Err(err) = route_ctrl.sync_split(&base_split_routes, &bypass_now, true) {
+        if let Err(err) = route_ctrl.sync_split(&initial_desired, &bypass_now, true) {
             let _ = child.kill();
             let _ = child.wait();
             status_doc.error = Some(err.clone());
@@ -2941,7 +2949,8 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
 
     let mut exit_err: Option<String> = None;
     let exit_reason: String;
-    let mut last_reported_streams = 0usize;
+    let mut last_reported_streams = splitter.cached_stream_count();
+    let mut last_reported_cameras = splitter.cached_camera_count();
     let mut last_full_extras: Vec<IpPrefix> = Vec::new();
     let mut desired_buf: Vec<IpPrefix> = Vec::with_capacity(base_split_routes.len() + 32);
     let mut bypass_buf: Vec<IpAddr> = Vec::with_capacity(base_bypass_ips.len() + 8);
@@ -2950,7 +2959,8 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
     let mut probe_requested = false;
 
     status_doc.active = true;
-    status_doc.active_stream_routes = 0;
+    status_doc.active_stream_routes = last_reported_streams;
+    status_doc.active_camera_routes = last_reported_cameras;
     status_doc.extra_media_routes = 0;
     status_doc.error = None;
     status_doc.wg_e2e_ok = wg_e2e_ok;
@@ -3033,9 +3043,14 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
 
                     if split_changed {
                         let stream_count = splitter.cached_stream_count();
-                        if stream_count != last_reported_streams {
+                        let camera_count = splitter.cached_camera_count();
+                        if stream_count != last_reported_streams
+                            || camera_count != last_reported_cameras
+                        {
                             last_reported_streams = stream_count;
+                            last_reported_cameras = camera_count;
                             status_doc.active_stream_routes = stream_count;
+                            status_doc.active_camera_routes = camera_count;
                             status_doc.updated_unix_ms = unix_ms();
                             status_writer.write(&status_doc);
                         }
@@ -3073,7 +3088,11 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
             RoutingMode::SplitVoiceBr => {
                 if splitter.is_pending() {
                     15
-                } else if splitter.has_active_voice() || last_reported_streams > 0 {
+                } else if splitter.has_active_voice()
+                    || splitter.has_active_camera_hold()
+                    || last_reported_streams > 0
+                    || last_reported_cameras > 0
+                {
                     25
                 } else {
                     250
@@ -3174,6 +3193,7 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
 
     status_doc.active = false;
     status_doc.active_stream_routes = 0;
+    status_doc.active_camera_routes = 0;
     status_doc.extra_media_routes = 0;
     status_doc.error = exit_err.clone();
     status_doc.updated_unix_ms = unix_ms();

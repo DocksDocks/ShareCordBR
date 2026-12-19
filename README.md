@@ -39,7 +39,7 @@ Você **não precisa** baixar um arquivo `.conf` na mão se não quiser:
 1. Em **Discord**, escolha **`Normal`**, **`Phoenix`** ou **`Ambos`** (o ponto verde indica quais estão instalados no seu PC).
 2. Em **Voz e câmera**, escolha:
    - **`Na VPN`** *(recomendado para câmera)*: passa Go Live, **câmera** e voz do Discord pela VPN (jogos, navegador e todo o restante do PC continuam fora dela).
-   - **`Direta BR`**: mantém suas chamadas de voz diretas no Brasil com ping baixo enquanto apenas o Go Live e a sinalização vão pela VPN. *A câmera não funciona nesse modo porque o Discord envia o vídeo da câmera na mesma conexão UDP da voz.*
+   - **`Direta BR`**: mantém suas chamadas de voz diretas no Brasil com ping baixo enquanto o Go Live vai pela VPN. **Ao ligar ou assistir uma câmera**, o ShareCordBR move a chamada automaticamente para a VPN (pode haver uma reconexão breve do áudio) e volta para o Brasil 15s depois que as câmeras desligarem. Se quiser usar câmera sem nenhuma reconexão de áudio, use **`Na VPN`**.
 3. Clique em **Conectar** e aprove o aviso de administrador do Windows (UAC), necessário apenas para subir o adaptador virtual **`ShareCordBR`**. Quando conectado, o app mostra a localização do servidor e o ping ao vivo logo abaixo do status.
 
 <p align="center">
@@ -69,7 +69,7 @@ Clique no ícone de engrenagem (**⚙**) no canto superior direito para abrir as
 ## Dúvidas comuns
 
 - **Preciso pagar VPN ou ter conta no Proton?** Não. O plano gratuito do Proton VPN não tem limite mensal de dados, e o ShareCordBR também aceita qualquer arquivo `.conf` WireGuard fora do Brasil.
-- **A câmera não liga ou ninguém vê meu vídeo:** o Discord usa a mesma conexão UDP da chamada de voz para transmitir a câmera. Se estiver em **`Direta BR`**, mude **Voz e câmera** para **`Na VPN`** e reconecte (seus jogos continuam fora da VPN).
+- **A câmera não liga ou o áudio reconecta ao ligar câmera:** o Discord usa a mesma conexão UDP da chamada de voz para transmitir a câmera. Em **`Direta BR`**, o ShareCordBR move automaticamente a chamada para a VPN quando uma câmera é ligada (podendo causar uma reconexão rápida do áudio) e retorna ao Brasil 15s depois que as câmeras desligarem. Para usar câmera sem reconectar o áudio, escolha **`Na VPN`** (seus jogos continuam fora da VPN).
 - **Afeta o ping dos meus jogos?** Não. Apenas os processos selecionados do Discord usam o túnel; jogos, navegador e outros apps continuam saindo direto pela sua internet no Brasil.
 - **Altera arquivos do Discord?** Não. Nenhum executável ou arquivo (`app.asar`) do Discord é modificado.
 - **Como fico sabendo de atualizações?** Quando houver uma nova release estável no GitHub, um ícone verde discreto de download aparece ao lado de `ShareCordBR` no topo da janela. Ao clicar, o app baixa o novo `ShareCordBR.exe`, valida o hash SHA-256 oficial e reinicia sozinho — sem instalador (com botão **Abrir no GitHub** como alternativa se a pasta não permitir escrita).

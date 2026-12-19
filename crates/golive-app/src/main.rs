@@ -50,6 +50,7 @@ fn daemon_status_visual_eq(a: &Option<DaemonStatus>, b: &Option<DaemonStatus>) -
         (Some(x), Some(y)) => {
             x.active == y.active
                 && x.active_stream_routes == y.active_stream_routes
+                && x.active_camera_routes == y.active_camera_routes
                 && x.endpoint == y.endpoint
                 && x.error == y.error
         }
