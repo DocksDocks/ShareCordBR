@@ -21,7 +21,7 @@ pub const MAX_UPDATE_EXE_BYTES: u64 = 256 * 1024 * 1024;
 
 const APP_UPDATE_USER_AGENT: &str = concat!("ShareCordBR/", env!("CARGO_PKG_VERSION"));
 const UPDATE_CACHE_FILE: &str = "update-cache.json";
-const UPDATE_CACHE_TTL_SECS: u64 = 12 * 60 * 60;
+const UPDATE_CACHE_TTL_SECS: u64 = 30 * 60;
 const STALE_TEMP_MAX_AGE_SECS: u64 = 60 * 60;
 const DOWNLOAD_DEADLINE: Duration = Duration::from_secs(600);
 const MAX_REDIRECT_HOPS: usize = 5;
@@ -393,9 +393,13 @@ pub fn parse_newer_release(body: &[u8], current_version: &str) -> Option<AppUpda
     })
 }
 
-/// Checks GitHub Releases using a 12-hour persistent cache and `If-None-Match` ETag revalidation.
+/// Checks GitHub Releases using a 30-minute persistent cache and `If-None-Match` ETag revalidation.
 #[cfg(windows)]
-pub fn check_latest_update_cached(data_dir: &Path, current_version: &str) -> Option<AppUpdateInfo> {
+fn check_latest_update_impl(
+    data_dir: &Path,
+    current_version: &str,
+    force: bool,
+) -> Result<Option<AppUpdateInfo>, String> {
     let now = unix_secs_now();
     let raw_cache = fs::read(data_dir.join(UPDATE_CACHE_FILE)).ok();
     let parsed_cache: UpdateCacheRef<'_> = raw_cache
@@ -409,11 +413,12 @@ pub fn check_latest_update_cached(data_dir: &Path, current_version: &str) -> Opt
     let cached_valid =
         valid_cached_update_ref(parsed_cache.cached_update.as_ref(), current_version);
     let cache_needs_upgrade = cached_valid.as_ref().is_some_and(|u| !u.can_self_update());
-    if !cache_needs_upgrade
+    if !force
+        && !cache_needs_upgrade
         && parsed_cache.last_checked_unix_secs > 0
         && now.saturating_sub(parsed_cache.last_checked_unix_secs) < UPDATE_CACHE_TTL_SECS
     {
-        return cached_valid;
+        return Ok(cached_valid);
     }
 
     let headers: Cow<'_, str> = if !cache_needs_upgrade
@@ -431,7 +436,7 @@ pub fn check_latest_update_cached(data_dir: &Path, current_version: &str) -> Opt
         Cow::Borrowed("Accept: application/vnd.github+json\r\n")
     };
 
-    let Ok(resp) = crate::proton::winhttp_request_with_options(
+    let resp = crate::proton::winhttp_request_with_options(
         APP_RELEASES_API_HOST,
         APP_UPDATE_USER_AGENT,
         "GET",
@@ -441,9 +446,7 @@ pub fn check_latest_update_cached(data_dir: &Path, current_version: &str) -> Opt
         &crate::proton::FAST_HTTP_TIMEOUTS,
         256 * 1024,
         true,
-    ) else {
-        return cached_valid;
-    };
+    )?;
 
     if resp.status == 304 {
         let updated_cache = UpdateCache {
@@ -452,11 +455,11 @@ pub fn check_latest_update_cached(data_dir: &Path, current_version: &str) -> Opt
             cached_update: cached_valid.clone(),
         };
         save_update_cache(data_dir, &updated_cache);
-        return cached_valid;
+        return Ok(cached_valid);
     }
 
     if !(200..300).contains(&resp.status) {
-        return cached_valid;
+        return Err(format!("GitHub retornou HTTP {}.", resp.status));
     }
 
     let newer = parse_newer_release(&resp.body, current_version);
@@ -466,7 +469,27 @@ pub fn check_latest_update_cached(data_dir: &Path, current_version: &str) -> Opt
         cached_update: newer.clone(),
     };
     save_update_cache(data_dir, &updated_cache);
-    newer
+    Ok(newer)
+}
+
+/// Checks GitHub Releases using a 30-minute persistent cache and `If-None-Match` ETag revalidation.
+#[cfg(windows)]
+pub fn check_latest_update_cached(data_dir: &Path, current_version: &str) -> Option<AppUpdateInfo> {
+    if let Ok(found) = check_latest_update_impl(data_dir, current_version, false) {
+        return found;
+    }
+    let raw_cache = fs::read(data_dir.join(UPDATE_CACHE_FILE)).ok()?;
+    let parsed_cache: UpdateCacheRef<'_> = serde_json::from_slice(&raw_cache).ok()?;
+    valid_cached_update_ref(parsed_cache.cached_update.as_ref(), current_version)
+}
+
+/// Forces an immediate GitHub Releases check bypassing the 30-minute cache TTL (keeps ETag/304).
+#[cfg(windows)]
+pub fn check_latest_update_force(
+    data_dir: &Path,
+    current_version: &str,
+) -> Result<Option<AppUpdateInfo>, String> {
+    check_latest_update_impl(data_dir, current_version, true)
 }
 
 #[cfg(not(windows))]
@@ -475,6 +498,14 @@ pub fn check_latest_update_cached(
     _current_version: &str,
 ) -> Option<AppUpdateInfo> {
     None
+}
+
+#[cfg(not(windows))]
+pub fn check_latest_update_force(
+    _data_dir: &Path,
+    _current_version: &str,
+) -> Result<Option<AppUpdateInfo>, String> {
+    Err("Verificação disponível apenas no Windows.".into())
 }
 
 /// Silently checks GitHub Releases for a newer stable version of ShareCordBR.
@@ -1400,5 +1431,10 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_cache_ttl_is_thirty_minutes() {
+        assert_eq!(UPDATE_CACHE_TTL_SECS, 1800);
     }
 }

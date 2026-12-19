@@ -509,7 +509,7 @@ fn start_background_services_once(ctx: &BackgroundServicesCtx) {
             }
         });
 
-    // Silent cached GitHub release check (12h TTL + ETag / 304)
+    // Silent cached GitHub release check (30m TTL + ETag / 304)
     let h_upd = ctx.app_handle.clone();
     let upd_dir = dir.clone();
     let _ = thread::Builder::new()

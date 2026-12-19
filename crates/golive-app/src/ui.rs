@@ -22,8 +22,8 @@ use golive_core::tunnel::{
     start_tunnel_elevated_with_hooks, stop_tunnel,
 };
 use golive_core::update::{
-    AppUpdateInfo, UpdateApplyError, check_for_app_update, download_update_to_staging,
-    spawn_relaunch_after_update, swap_executable_files,
+    AppUpdateInfo, UpdateApplyError, check_for_app_update, check_latest_update_force,
+    download_update_to_staging, spawn_relaunch_after_update, swap_executable_files,
 };
 use golive_core::wireguard::{
     WireGuardConfig, WireGuardSummary, discover_confs_in_limited, import_profile_file_parsed,
@@ -177,6 +177,7 @@ pub struct AppState {
     pub login_item_status: Option<LoginItemStatus>,
     pub login_item_busy: bool,
     pub available_update: Option<AppUpdateInfo>,
+    pub update_check_busy: bool,
     pub show_update_modal: bool,
     pub update_phase: UpdatePhase,
     pub cancel_update: Arc<AtomicBool>,
@@ -292,6 +293,7 @@ impl AppState {
             },
             login_item_busy: false,
             available_update: None,
+            update_check_busy: false,
             show_update_modal: false,
             update_phase: UpdatePhase::Idle,
             cancel_update: Arc::new(AtomicBool::new(false)),
@@ -2349,9 +2351,46 @@ fn render_settings_modal(s: &AppState, p: Palette) -> El {
         );
     }
 
+    let update_subtitle = if let Some(ref upd) = s.available_update {
+        text(format!("Disponível: v{}", upd.version))
+            .font(T_CAPTION)
+            .color(p.emerald)
+    } else {
+        text(format!("Versão atual {}", app_display_version()))
+            .font(T_CAPTION)
+            .color(p.text_muted)
+    };
+    let updates_row = row()
+        .key("row-check-updates")
+        .w_full()
+        .center_y()
+        .justify_between()
+        .gap(8.0)
+        .child(
+            col()
+                .key("row-check-updates-copy")
+                .grow(1.0)
+                .gap(1.0)
+                .child(text_static("Atualizações").font(T_LABEL).color(p.text))
+                .child(update_subtitle),
+        )
+        .child(compact_button(
+            "btn-check-updates",
+            if s.update_check_busy {
+                "Verificando…"
+            } else {
+                "Procurar por atualizações"
+            },
+            BtnTone::Neutral,
+            p,
+            !s.busy && !s.update_check_busy,
+            |s, _| check_updates_manual_async(s),
+        ));
+
     dialog = dialog
         .child(hairline("settings-div-2", p))
         .child(custom_row)
+        .child(updates_row)
         .child(tech_box);
 
     if (s.show_notice || s.status_is_error) && !s.status_message.is_empty() {
@@ -2516,6 +2555,68 @@ fn toggle_autostart_async(s: &mut AppState) {
         s.status_is_error = true;
         s.show_notice = true;
         s.status_message = "Não foi possível alterar a inicialização agora.".into();
+    }
+}
+
+fn check_updates_manual_async(s: &mut AppState) {
+    if s.update_check_busy || s.busy {
+        return;
+    }
+    if s.headless {
+        s.status_is_error = false;
+        s.show_notice = true;
+        s.status_message = format!(
+            "Você já está na versão mais recente ({}).",
+            app_display_version()
+        );
+        return;
+    }
+    let Some(handle) = s.app_handle.clone() else {
+        return;
+    };
+    s.update_check_busy = true;
+    s.status_is_error = false;
+    s.show_notice = true;
+    s.status_message = "Procurando por atualizações…".into();
+    let data_dir = s.data_dir.clone();
+
+    let spawn_res = spawn_guarded("manual-update-check", move || {
+        let res = check_latest_update_force(&data_dir, env!("CARGO_PKG_VERSION"));
+        handle.update(move |s: &mut AppState, _| {
+            s.update_check_busy = false;
+            match res {
+                Ok(Some(info)) => {
+                    s.available_update = Some(info);
+                    s.show_notice = false;
+                    s.status_is_error = false;
+                    s.show_settings_modal = false;
+                    if matches!(s.update_phase, UpdatePhase::Failed { .. }) {
+                        s.update_phase = UpdatePhase::Idle;
+                    }
+                    s.show_update_modal = true;
+                }
+                Ok(None) => {
+                    s.available_update = None;
+                    s.status_is_error = false;
+                    s.show_notice = true;
+                    s.status_message = format!(
+                        "Você já está na versão mais recente ({}).",
+                        app_display_version()
+                    );
+                }
+                Err(err) => {
+                    s.status_is_error = true;
+                    s.show_notice = true;
+                    s.status_message = format!("Não foi possível verificar atualizações: {err}");
+                }
+            }
+        });
+    });
+    if spawn_res.is_err() {
+        s.update_check_busy = false;
+        s.status_is_error = true;
+        s.show_notice = true;
+        s.status_message = "Não foi possível verificar atualizações agora.".into();
     }
 }
 
@@ -5090,5 +5191,24 @@ mod tests {
         let mut rt = Runtime::new(state, view, (500.0, 610.0), env);
         rt.frame(0.0);
         rt.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn manual_update_check_button_works_in_settings_modal() {
+        rune::ensure_el_hooks();
+        let env = Env {
+            system_dark: true,
+            scale: 1.5,
+        };
+        let mut rt = Runtime::new(AppState::for_scene("ready"), view, (500.0, 610.0), env);
+        rt.frame(0.0);
+        rt.try_click("btn-settings").expect("open settings modal");
+        rt.frame(1.0 / 60.0);
+        rt.try_click("btn-check-updates")
+            .expect("click check updates button");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.show_notice);
+        assert!(!rt.state.status_is_error);
+        assert!(rt.state.status_message.contains("versão mais recente"));
     }
 }
