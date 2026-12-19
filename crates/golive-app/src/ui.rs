@@ -17,8 +17,9 @@ use golive_core::settings::{
 };
 use golive_core::singbox::verify_singbox_binary;
 use golive_core::tunnel::{
-    DaemonStatus, build_and_validate_config, diagnose_tunnel, probe_direct_tcp_rtt,
-    probe_endpoint_rtt_ms, read_daemon_status, start_tunnel_elevated_with_hooks, stop_tunnel,
+    DaemonStatus, build_and_validate_config, diagnose_tunnel, export_diagnostic_report,
+    probe_direct_tcp_rtt, probe_endpoint_rtt_ms, read_daemon_status,
+    start_tunnel_elevated_with_hooks, stop_tunnel,
 };
 use golive_core::update::{
     AppUpdateInfo, UpdateApplyError, check_for_app_update, download_update_to_staging,
@@ -514,6 +515,8 @@ impl AppState {
                 endpoint: "185.159.157.2:51820".into(),
                 error: None,
                 updated_unix_ms: 0,
+                wg_e2e_ok: Some(true),
+                wg_e2e_rtt_ms: Some(104),
             });
         }
     }
@@ -2232,6 +2235,14 @@ fn render_settings_modal(s: &AppState, p: Palette) -> El {
             p,
             can_diag,
             |s, _| diagnose_tunnel_async(s),
+        ))
+        .child(compact_button(
+            "btn-export-log",
+            "Logs",
+            BtnTone::Neutral,
+            p,
+            !s.busy && !s.diag_busy,
+            |s, _| export_diagnostics_async(s),
         ))
         .child(spacer())
         .child(compact_button(
@@ -4070,23 +4081,28 @@ fn handle_proton_profile_result(
                 s.recompute_cached_labels();
                 refresh_peer_rtt_async(s);
             }
-            s.status_is_error = false;
-            s.show_notice = true;
             let location = if generated.city.trim().is_empty() {
                 generated.country.clone()
             } else {
                 format!("{}, {}", generated.city, generated.country)
             };
-            s.status_message = match generated.measured_rtt_ms {
-                Some(rtt) => format!(
-                    "Servidor Proton pronto: {} ({location} • {rtt}ms)",
-                    generated.server_name
-                ),
-                None => format!(
-                    "Servidor Proton pronto: {} ({location})",
-                    generated.server_name
-                ),
-            };
+            s.show_notice = true;
+            if let Some(warn) = generated.probe_warning {
+                s.status_is_error = true;
+                s.status_message = format!("{} ({location}) — {warn}", generated.server_name);
+            } else {
+                s.status_is_error = false;
+                s.status_message = match generated.measured_rtt_ms {
+                    Some(rtt) => format!(
+                        "Servidor Proton pronto: {} ({location} • {rtt}ms)",
+                        generated.server_name
+                    ),
+                    None => format!(
+                        "Servidor Proton pronto: {} ({location})",
+                        generated.server_name
+                    ),
+                };
+            }
         }
         Err(ProtonAuthError::HumanVerificationRequired {
             verification,
@@ -4355,6 +4371,13 @@ pub fn toggle_tunnel_async(s: &mut AppState) {
                             Err(e) => return (Err(e), Vec::new()),
                         };
                     let _scrub_guard = scrub_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let live_connect_installs = std::env::var_os("LOCALAPPDATA")
+                        .map(PathBuf::from)
+                        .map(|local| {
+                            discover_installations(&local, settings.custom_phoenix_exe.as_deref())
+                        })
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or_else(|| installs.clone());
                     type DiscordStopJob =
                         Option<std::thread::JoinHandle<(Vec<DiscordInstallation>, Vec<PathBuf>)>>;
                     let stop_handle: Mutex<DiscordStopJob> = Mutex::new(None);
@@ -4362,12 +4385,12 @@ pub fn toggle_tunnel_async(s: &mut AppState) {
                     let target_mode = settings.target_mode;
                     let auto_restart = settings.auto_restart_discord;
 
-                    let start_res = start_tunnel_elevated_with_hooks(
+                    let mut start_res = start_tunnel_elevated_with_hooks(
                         &data_dir,
                         &wg,
                         target_mode,
                         settings.routing_mode,
-                        &installs,
+                        &live_connect_installs,
                         &assets,
                         &cancel,
                         |stage| {
@@ -4416,20 +4439,45 @@ pub fn toggle_tunnel_async(s: &mut AppState) {
                         .unwrap_or_else(|e| e.into_inner())
                         .take()
                         .and_then(|jh| jh.join().ok());
-                    let (live_installs, stopped_exes) = overlap_res.unwrap_or_default();
+                    let (mut live_installs, stopped_exes) = overlap_res.unwrap_or_default();
+                    if live_installs.is_empty() {
+                        live_installs = live_connect_installs;
+                    }
 
                     if !stopped_exes.is_empty() {
-                        // Always relaunch Discord if we stopped it — even on failure or cancellation!
+                        // Let VPN routes & WireGuard handshake settle before relaunching Discord.
                         if start_res.is_ok() && !cancel.load(Ordering::Acquire) {
                             h_stage.update_if(|s: &mut AppState, _| {
                                 if !s.cancel_connect.load(Ordering::Acquire) {
-                                    s.busy_stage = "Reabrindo Discord…".into();
+                                    s.busy_stage = "Aguardando VPN estabilizar…".into();
                                     true
                                 } else {
                                     false
                                 }
                             });
+                            let mut cancelled_during_settle = false;
+                            for _ in 0..12 {
+                                if cancel.load(Ordering::Acquire) {
+                                    cancelled_during_settle = true;
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(50));
+                            }
+                            if cancelled_during_settle {
+                                let _ = stop_tunnel(&data_dir);
+                                start_res = Err("Conexão cancelada.".into());
+                            } else {
+                                h_stage.update_if(|s: &mut AppState, _| {
+                                    if !s.cancel_connect.load(Ordering::Acquire) {
+                                        s.busy_stage = "Reabrindo Discord…".into();
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                });
+                            }
                         }
+                        // Always relaunch Discord if we stopped it — even on failure or cancellation!
                         relaunch_executables(&stopped_exes);
                     }
                     (start_res, live_installs)
@@ -4552,6 +4600,75 @@ fn validate_config_async(s: &mut AppState) {
     }
 }
 
+fn export_diagnostics_async(s: &mut AppState) {
+    if s.busy || s.diag_busy {
+        return;
+    }
+    if s.headless {
+        s.status_is_error = false;
+        s.show_notice = true;
+        s.status_message = "Diagnóstico salvo em ShareCordBR-diagnostico.txt.".into();
+        return;
+    }
+    let Some(handle) = s.app_handle.clone() else {
+        return;
+    };
+    s.diag_busy = true;
+    s.status_is_error = false;
+    s.show_notice = true;
+    s.status_message = "Gerando relatório de diagnóstico…".into();
+
+    let data_dir = s.data_dir.clone();
+    let settings = s.settings.clone();
+    let installs = s.installs.clone();
+
+    let spawn_res = spawn_guarded("export-diagnostics", move || {
+        let live_installs = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .map(|local| discover_installations(&local, settings.custom_phoenix_exe.as_deref()))
+            .filter(|v| !v.is_empty())
+            .unwrap_or(installs);
+        let out_path = std::env::var_os("USERPROFILE")
+            .map(|home| PathBuf::from(home).join("Desktop"))
+            .filter(|desktop| desktop.is_dir())
+            .unwrap_or_else(|| data_dir.clone())
+            .join("ShareCordBR-diagnostico.txt");
+
+        let assets = resolve_singbox_assets_in(&data_dir, cfg!(feature = "embed-runtime")).ok();
+        let res = export_diagnostic_report(
+            &data_dir,
+            &settings,
+            &live_installs,
+            assets.as_ref(),
+            &out_path,
+        );
+        if let Ok(ref saved_path) = res {
+            let _ = rune::reveal_path(saved_path);
+        }
+
+        handle.update(move |s: &mut AppState, _| {
+            s.diag_busy = false;
+            s.show_notice = true;
+            match res {
+                Ok(path) => {
+                    s.status_is_error = false;
+                    s.status_message = format!("Diagnóstico salvo em {}.", path.display());
+                }
+                Err(e) => {
+                    s.status_is_error = true;
+                    s.status_message = e;
+                }
+            }
+        });
+    });
+    if spawn_res.is_err() {
+        s.diag_busy = false;
+        s.status_is_error = true;
+        s.show_notice = true;
+        s.status_message = "Não foi possível gerar o diagnóstico agora.".into();
+    }
+}
+
 fn diagnose_tunnel_async(s: &mut AppState) {
     if s.busy || s.diag_busy {
         return;
@@ -4568,12 +4685,13 @@ fn diagnose_tunnel_async(s: &mut AppState) {
     s.diag_busy = true;
     s.status_is_error = false;
     s.show_notice = true;
-    s.status_message = "Testando conexão e latência…".into();
+    s.status_message = "Testando túnel WireGuard (envio e retorno)…".into();
 
     let data_dir = s.data_dir.clone();
     let spawn_res = spawn_guarded("diagnose-tunnel", move || {
+        let assets = resolve_singbox_assets_in(&data_dir, cfg!(feature = "embed-runtime")).ok();
         let res = load_profile_file(&profile_path).map(|wg| {
-            let diag = diagnose_tunnel(&wg, &data_dir);
+            let diag = diagnose_tunnel(&wg, &data_dir, assets.as_ref());
             diag.format_summary()
         });
 
@@ -4652,6 +4770,17 @@ mod tests {
         assert!(rt.state.show_notice);
         assert!(rt.state.status_is_error);
         assert!(rt.state.status_message.contains(".conf"));
+
+        rt.try_click("btn-export-log")
+            .expect("export logs button click");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.show_notice);
+        assert!(!rt.state.status_is_error);
+        assert!(
+            rt.state
+                .status_message
+                .contains("ShareCordBR-diagnostico.txt")
+        );
 
         rt.try_click("btn-license").expect("license button click");
         rt.frame(1.0 / 60.0);
@@ -4918,6 +5047,8 @@ mod tests {
             endpoint: "185.159.157.2:51820".into(),
             error: None,
             updated_unix_ms: 0,
+            wg_e2e_ok: None,
+            wg_e2e_rtt_ms: None,
         });
         let mut rt = Runtime::new(state, view, (500.0, 610.0), env);
         rt.frame(0.0);

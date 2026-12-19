@@ -840,6 +840,179 @@ fn build_config_struct<'a>(
     }
 }
 
+pub struct ProbeInboundConfig {
+    pub port: u16,
+    pub username: Zeroizing<String>,
+    pub password: Zeroizing<String>,
+}
+
+fn build_probe_cidrs(extra_probe_ip: Option<IpAddr>) -> Vec<String> {
+    let mut cidrs = vec!["1.1.1.1/32".to_owned(), "1.0.0.1/32".to_owned()];
+    if let Some(IpAddr::V4(v4)) = extra_probe_ip {
+        let entry = format!("{v4}/32");
+        if !cidrs.iter().any(|c| c == &entry) {
+            cidrs.push(entry);
+        }
+    }
+    cidrs
+}
+
+fn probe_inbound_json(probe: &ProbeInboundConfig) -> Value {
+    serde_json::json!({
+        "type": "http",
+        "tag": "probe-in",
+        "listen": "127.0.0.1",
+        "listen_port": probe.port,
+        "users": [{
+            "username": probe.username.as_str(),
+            "password": probe.password.as_str()
+        }]
+    })
+}
+
+fn probe_route_rules_json(extra_probe_ip: Option<IpAddr>) -> [Value; 2] {
+    let cidrs = build_probe_cidrs(extra_probe_ip);
+    [
+        serde_json::json!({
+            "inbound": ["probe-in"],
+            "network": "tcp",
+            "ip_cidr": cidrs,
+            "port": [80],
+            "outbound": "wg-out"
+        }),
+        serde_json::json!({
+            "inbound": ["probe-in"],
+            "action": "reject"
+        }),
+    ]
+}
+
+/// Injects an authenticated loopback-only HTTP inbound (`probe-in`) and prepends its allowlist +
+/// reject rules BEFORE Rule 0 so ShareCordBR itself can prove real end-to-end `wg-out` traffic.
+pub fn inject_probe_inbound(
+    config_bytes: &[u8],
+    probe: &ProbeInboundConfig,
+    extra_probe_ip: Option<IpAddr>,
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    let mut root: Value = serde_json::from_slice(config_bytes)
+        .map_err(|e| format!("Falha ao interpretar JSON do sing-box: {e}"))?;
+    let inbounds = root
+        .get_mut("inbounds")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| "Configuração sing-box sem lista de inbounds.".to_owned())?;
+    inbounds.push(probe_inbound_json(probe));
+
+    let rules = root
+        .get_mut("route")
+        .and_then(Value::as_object_mut)
+        .and_then(|r| r.get_mut("rules"))
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| "Configuração sing-box sem route.rules.".to_owned())?;
+    let [allow_rule, reject_rule] = probe_route_rules_json(extra_probe_ip);
+    rules.insert(0, reject_rule);
+    rules.insert(0, allow_rule);
+
+    let mut out = Zeroizing::new(Vec::with_capacity(config_bytes.len() + 384));
+    serde_json::to_writer(&mut *out, &root)
+        .map_err(|e| format!("Falha ao serializar config com probe-in: {e}"))?;
+    Ok(out)
+}
+
+#[derive(Serialize)]
+struct WgProbeConfigOut<'a> {
+    log: LogSer,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dns: Option<DnsSer>,
+    inbounds: [Value; 1],
+    endpoints: [WireGuardEndpointSer<'a>; 1],
+    outbounds: [DirectOutboundSer; 1],
+    route: WgProbeRouteSer,
+}
+
+#[derive(Serialize)]
+struct WgProbeRouteSer {
+    auto_detect_interface: bool,
+    #[serde(rename = "final")]
+    final_outbound: &'static str,
+    rules: [Value; 2],
+}
+
+/// Builds a minimal no-TUN / no-admin sing-box config solely to verify real end-to-end
+/// data delivery through `wg-out`.
+pub fn serialize_wg_probe_config_bytes(
+    wg: &WireGuardConfig,
+    resolved_peer_ip: Option<IpAddr>,
+    uplink_mtu: Option<u16>,
+    probe: &ProbeInboundConfig,
+    extra_probe_ip: Option<IpAddr>,
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    let effective_peer_ip =
+        resolved_peer_ip.or_else(|| wg.peer.endpoint_host.parse::<IpAddr>().ok());
+    let mtu = wg.effective_mtu_for_peer_and_link(effective_peer_ip, uplink_mtu);
+    let mut peer_addr_buf = String::with_capacity(48);
+    let peer_addr = if let Some(ip) = effective_peer_ip {
+        let _ = write!(&mut peer_addr_buf, "{ip}");
+        peer_addr_buf.as_str()
+    } else {
+        wg.peer.endpoint_host.as_str()
+    };
+    let needs_dns = effective_peer_ip.is_none();
+    let keepalive = wg
+        .peer
+        .persistent_keepalive
+        .filter(|&s| s > 0)
+        .map_or(25, |s| s.clamp(15, 25));
+
+    let cfg = WgProbeConfigOut {
+        log: LogSer {
+            level: "debug",
+            timestamp: false,
+        },
+        dns: needs_dns.then_some(DnsSer {
+            servers: [DnsServerSer {
+                kind: "local",
+                tag: "dns-local",
+            }],
+        }),
+        inbounds: [probe_inbound_json(probe)],
+        endpoints: [WireGuardEndpointSer {
+            kind: "wireguard",
+            tag: "wg-out",
+            system: false,
+            mtu,
+            workers: 1,
+            udp_timeout: "2m",
+            udp_nat_max: 2048,
+            address: &wg.interface.addresses,
+            private_key: &wg.interface.private_key,
+            peers: [WireGuardPeerSer {
+                address: peer_addr,
+                port: wg.peer.endpoint_port,
+                public_key: &wg.peer.public_key,
+                pre_shared_key: wg.peer.preshared_key.as_deref(),
+                allowed_ips: &wg.peer.allowed_ips,
+                persistent_keepalive_interval: keepalive,
+            }],
+            udp_mapping: "endpoint_independent",
+            udp_filtering: "endpoint_independent",
+            domain_resolver: needs_dns.then_some("dns-local"),
+        }],
+        outbounds: [DirectOutboundSer {
+            kind: "direct",
+            tag: "direct",
+        }],
+        route: WgProbeRouteSer {
+            auto_detect_interface: true,
+            final_outbound: "direct",
+            rules: probe_route_rules_json(extra_probe_ip),
+        },
+    };
+    let mut out = Zeroizing::new(Vec::with_capacity(2048));
+    serde_json::to_writer(&mut *out, &cfg)
+        .map_err(|e| format!("Falha ao serializar JSON de probe do sing-box: {e}"))?;
+    Ok(out)
+}
+
 /// Serializes sing-box config directly into a zeroizing byte buffer (~1–2 allocs vs ~385 DOM allocs).
 pub fn serialize_singbox_config_bytes(
     wg: &WireGuardConfig,
@@ -1130,5 +1303,92 @@ mod tests {
         let cfg = build_singbox_config(&ipv4_wg, &targets, RoutingMode::SplitVoiceBr, &[], None);
         assert!(cfg.get("dns").is_none());
         assert_eq!(cfg["route"]["final"], "wg-out");
+    }
+
+    #[test]
+    fn verifies_probe_inbound_configs_with_real_singbox() {
+        let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = crate_dir
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or(crate_dir);
+        let exe = repo_root
+            .join("vendor")
+            .join("sing-box")
+            .join("sing-box.exe");
+        let manifest = repo_root.join("vendor").join("singbox-manifest.json");
+        verify_singbox_binary(&exe, &manifest).expect("prepared sing-box binary should verify");
+
+        let ip_wg = parse_wireguard_conf(
+            "[Interface]\n\
+             PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE=\n\
+             Address = 10.2.0.2/32\n\
+             [Peer]\n\
+             PublicKey = BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBAAE=\n\
+             AllowedIPs = 0.0.0.0/0\n\
+             Endpoint = 185.159.157.2:51820\n",
+        )
+        .unwrap();
+        let host_wg = parse_wireguard_conf(
+            "[Interface]\n\
+             PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE=\n\
+             Address = 10.2.0.2/32\n\
+             [Peer]\n\
+             PublicKey = BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBAAE=\n\
+             AllowedIPs = 0.0.0.0/0\n\
+             Endpoint = us-free-1.protonvpn.net:51820\n",
+        )
+        .unwrap();
+        let probe = ProbeInboundConfig {
+            port: 18099,
+            username: Zeroizing::new("0123456789abcdef".to_owned()),
+            password: Zeroizing::new("fedcba9876543210".to_owned()),
+        };
+        let extra_ip: IpAddr = "162.159.135.232".parse().unwrap();
+        let installs = sample_installs();
+        let resolved = ResolvedDiscordHosts::default();
+        let targets = collect_routing_targets(TargetMode::Both, &installs);
+
+        for routing_mode in [RoutingMode::Full, RoutingMode::SplitVoiceBr] {
+            let prefixes = match routing_mode {
+                RoutingMode::Full => full_mode_prefixes(&resolved),
+                RoutingMode::SplitVoiceBr => split_base_prefixes(&resolved),
+            };
+            let base = serialize_singbox_config_bytes(
+                &ip_wg,
+                &targets,
+                routing_mode,
+                &prefixes,
+                Some("185.159.157.2".parse().unwrap()),
+                Some(1428),
+            )
+            .unwrap();
+            let injected = inject_probe_inbound(&base, &probe, Some(extra_ip)).unwrap();
+            let val: Value = serde_json::from_slice(&injected).unwrap();
+            assert_eq!(val["route"]["rules"][0]["inbound"][0], "probe-in");
+            assert_eq!(val["route"]["rules"][0]["outbound"], "wg-out");
+            assert_eq!(val["route"]["rules"][1]["inbound"][0], "probe-in");
+            assert_eq!(val["route"]["rules"][1]["action"], "reject");
+            validate_config_bytes_with_singbox(&exe, &injected).unwrap_or_else(|e| {
+                panic!("sing-box check failed for injected probe-in ({routing_mode:?}): {e}")
+            });
+        }
+
+        for (wg, peer_ip, expect_dns) in [
+            (&ip_wg, Some("185.159.157.2".parse().unwrap()), false),
+            (&host_wg, None, true),
+        ] {
+            let bytes =
+                serialize_wg_probe_config_bytes(wg, peer_ip, Some(1428), &probe, Some(extra_ip))
+                    .unwrap();
+            let val: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(val["route"]["rules"][0]["inbound"][0], "probe-in");
+            assert_eq!(val["route"]["rules"][0]["outbound"], "wg-out");
+            assert_eq!(val["route"]["rules"][1]["inbound"][0], "probe-in");
+            assert_eq!(val["route"]["rules"][1]["action"], "reject");
+            assert_eq!(val.get("dns").is_some(), expect_dns);
+            validate_config_bytes_with_singbox(&exe, &bytes)
+                .expect("sing-box check failed for standalone probe config");
+        }
     }
 }

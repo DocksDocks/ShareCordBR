@@ -56,7 +56,9 @@ mod win {
         InitializeIpInterfaceEntry, MIB_IF_ROW2, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2,
         MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE, NotifyRouteChange2, SetIpInterfaceEntry,
     };
-    use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
+    use windows_sys::Win32::NetworkManagement::Ndis::{
+        IfOperStatusUp, MediaConnectStateConnected, NET_LUID_LH,
+    };
     use windows_sys::Win32::Networking::WinSock::{
         AF_INET, AF_INET6, AF_UNSPEC, IN_ADDR, IN6_ADDR, MIB_IPPROTO_NETMGMT, SOCKADDR_IN,
         SOCKADDR_IN6, SOCKADDR_INET,
@@ -507,6 +509,78 @@ mod win {
             }
         }
 
+        /// Returns `true` once the Wintun adapter reports operational link UP and connected.
+        pub fn is_adapter_up(&self) -> bool {
+            let mut row: MIB_IF_ROW2 = unsafe { std::mem::zeroed() };
+            row.InterfaceLuid = self.luid;
+            let ok = unsafe { GetIfEntry2(&mut row) } == 0;
+            ok && row.OperStatus == IfOperStatusUp
+                && row.MediaConnectState == MediaConnectStateConnected
+        }
+
+        /// Returns `true` when Windows FIB selects this adapter for `probe_ip`.
+        pub fn routes_ip_via_adapter(&self, probe_ip: IpAddr) -> bool {
+            let mut probe: SOCKADDR_INET = unsafe { std::mem::zeroed() };
+            match probe_ip {
+                IpAddr::V4(v4) => {
+                    probe.si_family = AF_INET;
+                    let mut sa: SOCKADDR_IN = unsafe { std::mem::zeroed() };
+                    sa.sin_family = AF_INET;
+                    sa.sin_addr = ipv4_to_in_addr(v4);
+                    probe.Ipv4 = sa;
+                }
+                IpAddr::V6(v6) => {
+                    probe.si_family = AF_INET6;
+                    let mut sa: SOCKADDR_IN6 = unsafe { std::mem::zeroed() };
+                    sa.sin6_family = AF_INET6;
+                    sa.sin6_addr = ipv6_to_in6_addr(v6);
+                    probe.Ipv6 = sa;
+                }
+            }
+            let mut best: MIB_IPFORWARD_ROW2 = unsafe { std::mem::zeroed() };
+            let mut best_src: SOCKADDR_INET = unsafe { std::mem::zeroed() };
+            let rc = unsafe {
+                GetBestRoute2(
+                    core::ptr::null(),
+                    0,
+                    core::ptr::null(),
+                    &probe,
+                    0,
+                    &mut best,
+                    &mut best_src,
+                )
+            };
+            rc == 0 && unsafe { best.InterfaceLuid.Value == self.luid.Value }
+        }
+
+        /// Returns a concise diagnostic summary of the selected physical IPv4/IPv6 underlay NICs.
+        pub fn physical_gateway_summary(&self) -> String {
+            fn fmt_gw(gw: Option<PhysGateway>) -> String {
+                let Some(g) = gw else {
+                    return "none".to_owned();
+                };
+                let luid_val = unsafe { g.luid.Value };
+                let mut row: MIB_IF_ROW2 = unsafe { std::mem::zeroed() };
+                row.InterfaceLuid = g.luid;
+                if unsafe { GetIfEntry2(&mut row) } == 0 {
+                    let end = row
+                        .Alias
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(row.Alias.len());
+                    let alias = String::from_utf16_lossy(&row.Alias[..end]);
+                    format!("{alias} (luid=0x{luid_val:x}, mtu={})", row.Mtu)
+                } else {
+                    format!("luid=0x{luid_val:x}")
+                }
+            }
+            format!(
+                "v4=[{}], v6=[{}]",
+                fmt_gw(self.phys_v4),
+                fmt_gw(self.phys_v6)
+            )
+        }
+
         pub fn clear(&mut self) {
             for &prefix in &self.installed {
                 let row = row_for_prefix(&self.template_v4, &self.template_v6, prefix);
@@ -868,6 +942,18 @@ mod win {
 
         pub fn stats(&self) -> Option<AdapterStats> {
             None
+        }
+
+        pub fn is_adapter_up(&self) -> bool {
+            true
+        }
+
+        pub fn routes_ip_via_adapter(&self, _probe_ip: IpAddr) -> bool {
+            true
+        }
+
+        pub fn physical_gateway_summary(&self) -> String {
+            "non-windows".into()
         }
 
         pub fn clear(&mut self) {

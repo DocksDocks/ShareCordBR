@@ -591,6 +591,7 @@ pub struct ProtonGeneratedProfile {
     pub measured_rtt_ms: Option<u32>,
     pub session_saved: bool,
     pub account_label: Option<String>,
+    pub probe_warning: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1559,12 +1560,25 @@ fn score_server_probe(
 }
 
 /// Single-threaded WinSock2 `select()` 2-stage hedged server probe (0 OS threads, 0 leaked sockets).
-fn pick_best_server_for_brazil(candidates: Vec<ProtonServer>) -> Option<ProtonServer> {
+/// Returns up to 3 top distinct responsive servers ordered by latency, load, score, and distance.
+fn pick_ranked_servers_for_brazil(candidates: Vec<ProtonServer>) -> Vec<ProtonServer> {
     const MAX_BATCH: usize = 18;
     const STAGE1_COUNT: usize = 8;
     const MAX_PASS1_CITIES: usize = 12;
+    const MAX_RANKED: usize = 3;
 
-    let fallback_first = candidates.first().cloned()?;
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let fallback_ranked: Vec<ProtonServer> = {
+        let mut seen = HashSet::new();
+        candidates
+            .iter()
+            .filter(|c| seen.insert(c.entry_ip.clone()))
+            .take(MAX_RANKED)
+            .cloned()
+            .collect()
+    };
     let mut probe_batch: Vec<ProtonServer> = Vec::with_capacity(MAX_BATCH);
     let mut city_counts: std::collections::HashMap<(String, String), usize> =
         std::collections::HashMap::new();
@@ -1625,7 +1639,7 @@ fn pick_best_server_for_brazil(candidates: Vec<ProtonServer>) -> Option<ProtonSe
         })
         .collect();
     if addrs.is_empty() {
-        return Some(fallback_first);
+        return fallback_ranked;
     }
 
     let total_deadline = Instant::now() + Duration::from_millis(850);
@@ -1674,11 +1688,28 @@ fn pick_best_server_for_brazil(candidates: Vec<ProtonServer>) -> Option<ProtonSe
             cand.distance_km,
         )
     });
-    responsive
+    let mut ranked: Vec<ProtonServer> = Vec::with_capacity(MAX_RANKED);
+    let mut picked_ips: HashSet<String> = HashSet::new();
+    for (_, _, _, cand) in responsive {
+        if ranked.len() >= MAX_RANKED {
+            break;
+        }
+        if picked_ips.insert(cand.entry_ip.clone()) {
+            ranked.push(cand);
+        }
+    }
+    if ranked.is_empty() {
+        fallback_ranked
+    } else {
+        ranked
+    }
+}
+
+#[allow(dead_code)]
+fn pick_best_server_for_brazil(candidates: Vec<ProtonServer>) -> Option<ProtonServer> {
+    pick_ranked_servers_for_brazil(candidates)
         .into_iter()
         .next()
-        .map(|(_, _, _, cand)| cand)
-        .or(Some(fallback_first))
 }
 
 pub fn ed25519_public_pem(signing: &SigningKey) -> String {
@@ -2974,16 +3005,25 @@ fn login_and_generate_profile_with_version(
         .map_err(|err| attach_post_auth_pending(err, &mut guard))
 }
 
+fn format_proton_device_name(seed: &[u8; 32]) -> String {
+    format!("ShareCordBR-{:02x}{:02x}", seed[0], seed[1])
+}
+
+fn resolve_existing_singbox_assets(data_dir: &Path) -> Option<crate::settings::SingBoxAssets> {
+    crate::settings::resolve_singbox_assets_in(data_dir, false).ok()
+}
+
 fn issue_certificate(
     client: &ProtonClient,
     session: (&str, &str),
     pub_pem: &str,
+    device_name: &str,
 ) -> Result<(u64, bool), ProtonRequestError> {
     let cert_try1 = json!({
         "ClientPublicKey": pub_pem,
         "ClientPublicKeyMode": "EC",
         "Mode": "persistent",
-        "DeviceName": "ShareCordBR"
+        "DeviceName": device_name
     });
     match client.request_typed::<CertificateResponse>(
         "POST",
@@ -3001,7 +3041,7 @@ fn issue_certificate(
                 "ClientPublicKey": pub_pem,
                 "ClientPublicKeyMode": "EC",
                 "Mode": "session",
-                "DeviceName": "ShareCordBR",
+                "DeviceName": device_name,
                 "Duration": format!("{PROTON_SESSION_CERT_MINUTES} min"),
                 "Features": []
             });
@@ -3017,6 +3057,24 @@ fn issue_certificate(
     }
 }
 
+fn generate_key_and_issue_cert(
+    client: &ProtonClient,
+    session: (&str, &str),
+) -> Result<(Zeroizing<[u8; 32]>, u64, bool), ProtonRequestError> {
+    let mut seed = Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut *seed).map_err(|_| {
+        ProtonRequestError::Auth(ProtonAuthError::FallbackSuggested {
+            is_captcha: false,
+            reason: "Falha ao gerar entropia local para a chave WireGuard.".into(),
+        })
+    })?;
+    let signing = SigningKey::from_bytes(&seed);
+    let pub_pem = ed25519_public_pem(&signing);
+    let device_name = format_proton_device_name(&seed);
+    let (exp, is_session_bound) = issue_certificate(client, session, &pub_pem, &device_name)?;
+    Ok((seed, exp, is_session_bound))
+}
+
 fn finish_authenticated_profile(
     client: &ProtonClient,
     guard: &mut SessionLogoutGuard,
@@ -3028,10 +3086,10 @@ fn finish_authenticated_profile(
     let session_pair = guard.session();
 
     // Overlap certificate issuance + ed25519 keygen with logicals fetch & server probing!
-    let (best_res, cert_res) = if let Some((seed, exp)) = reusable_cert {
+    let (ranked_res, cert_res) = if let Some((seed, exp)) = reusable_cert {
         let srv = client
             .fetch_free_logicals(session_pair)
-            .map(pick_best_server_for_brazil);
+            .map(pick_ranked_servers_for_brazil);
         (srv, Ok((seed, exp, false, false)))
     } else {
         let client_cert = client.clone();
@@ -3040,22 +3098,13 @@ fn finish_authenticated_profile(
         type CertIssueResult = Result<(Zeroizing<[u8; 32]>, u64, bool, bool), ProtonRequestError>;
         thread::scope(|scope| {
             let h_cert = scope.spawn(move || -> CertIssueResult {
-                let mut seed = Zeroizing::new([0u8; 32]);
-                getrandom::fill(&mut *seed).map_err(|_| {
-                    ProtonRequestError::Auth(ProtonAuthError::FallbackSuggested {
-                        is_captcha: false,
-                        reason: "Falha ao gerar entropia local para a chave WireGuard.".into(),
-                    })
-                })?;
-                let signing = SigningKey::from_bytes(&seed);
-                let pub_pem = ed25519_public_pem(&signing);
-                let (exp, is_session_bound) =
-                    issue_certificate(&client_cert, (&uid_c, &tok_c), &pub_pem)?;
+                let (seed, exp, is_session_bound) =
+                    generate_key_and_issue_cert(&client_cert, (&uid_c, &tok_c))?;
                 Ok((seed, exp, is_session_bound, true))
             });
             let srv = client
                 .fetch_free_logicals(session_pair)
-                .map(pick_best_server_for_brazil);
+                .map(pick_ranked_servers_for_brazil);
             let cert = h_cert.join().unwrap_or_else(|_| {
                 Err(ProtonRequestError::Auth(
                     ProtonAuthError::FallbackSuggested {
@@ -3068,29 +3117,119 @@ fn finish_authenticated_profile(
         })
     };
 
-    let Some(best_server) = best_res? else {
+    let ranked = ranked_res?;
+    let Some(mut selected) = ranked.first().cloned() else {
         return Err(ProtonRequestError::Auth(ProtonAuthError::FallbackSuggested {
             is_captcha: false,
             reason: "Nenhum servidor gratuito fora do Brasil está disponível no momento. Baixe um .conf pelo navegador."
                 .into(),
         }));
     };
-    let (seed, cert_exp, is_session_bound, issued_new_cert) = cert_res?;
+    let (mut seed, mut cert_exp, mut is_session_bound, mut issued_new_cert) = cert_res?;
     if is_session_bound {
         guard.disarm();
     }
 
-    let priv_x25519 = x25519_from_ed25519_seed(&seed);
-    let conf_text = build_proton_conf(&best_server, &priv_x25519);
-    let parsed_wg = parse_wireguard_conf(&conf_text).map_err(|e| {
+    let mut priv_x25519 = x25519_from_ed25519_seed(&seed);
+    let mut conf_text = build_proton_conf(&selected, &priv_x25519);
+    let mut parsed_wg = parse_wireguard_conf(&conf_text).map_err(|e| {
         ProtonRequestError::Auth(ProtonAuthError::FallbackSuggested {
             is_captcha: false,
             reason: format!("Perfil WireGuard gerado é inválido: {e}"),
         })
     })?;
 
+    // Verify end-to-end data flow when no daemon is active (avoids saving a jailed .conf).
+    let mut probe_warning: Option<String> = None;
+    if !crate::tunnel::read_daemon_status(data_dir).is_some_and(|s| s.active)
+        && let Some(assets) = resolve_existing_singbox_assets(data_dir)
+    {
+        use crate::tunnel::{WireGuardE2eOutcome, probe_wireguard_e2e};
+        let mut outcome = probe_wireguard_e2e(
+            &parsed_wg,
+            &assets.exe_path,
+            &assets.manifest_path,
+            Duration::from_secs(4),
+            None,
+        );
+
+        if matches!(outcome, WireGuardE2eOutcome::HandshakeOkNoData) && !issued_new_cert {
+            let (new_seed, new_exp, new_session_bound) =
+                generate_key_and_issue_cert(client, guard.session())?;
+            seed = new_seed;
+            cert_exp = new_exp;
+            is_session_bound = new_session_bound;
+            issued_new_cert = true;
+            if is_session_bound {
+                guard.disarm();
+            }
+            priv_x25519 = x25519_from_ed25519_seed(&seed);
+            conf_text = build_proton_conf(&selected, &priv_x25519);
+            parsed_wg = parse_wireguard_conf(&conf_text).map_err(|e| {
+                ProtonRequestError::Auth(ProtonAuthError::FallbackSuggested {
+                    is_captcha: false,
+                    reason: format!("Perfil WireGuard gerado é inválido: {e}"),
+                })
+            })?;
+            outcome = probe_wireguard_e2e(
+                &parsed_wg,
+                &assets.exe_path,
+                &assets.manifest_path,
+                Duration::from_millis(3500),
+                None,
+            );
+        }
+
+        if matches!(
+            outcome,
+            WireGuardE2eOutcome::HandshakeOkNoData | WireGuardE2eOutcome::NoHandshake
+        ) && ranked.len() >= 2
+        {
+            let alt = ranked[1].clone();
+            let alt_conf = build_proton_conf(&alt, &priv_x25519);
+            if let Ok(alt_wg) = parse_wireguard_conf(&alt_conf) {
+                selected = alt;
+                conf_text = alt_conf;
+                parsed_wg = alt_wg;
+                outcome = probe_wireguard_e2e(
+                    &parsed_wg,
+                    &assets.exe_path,
+                    &assets.manifest_path,
+                    Duration::from_millis(3500),
+                    None,
+                );
+            }
+        }
+
+        match outcome {
+            WireGuardE2eOutcome::Working { rtt_ms } => {
+                selected.measured_rtt_ms = Some(rtt_ms);
+            }
+            WireGuardE2eOutcome::HandshakeOkNoData => {
+                let reason = if is_session_bound {
+                    "O Proton bloqueou a passagem de dados na sessão automática (handshake OK, 0 bytes). Baixe o .conf grátis pelo site do Proton — importamos automaticamente."
+                } else {
+                    "O servidor Proton aceitou o WireGuard, mas bloqueou o tráfego (0 bytes). Na conta Proton Free, isso acontece se a conta já estiver conectada em outro PC/celular ou no app oficial do Proton. Desconecte outros aparelhos e tente novamente, ou baixe o .conf pelo navegador."
+                };
+                return Err(ProtonRequestError::Auth(
+                    ProtonAuthError::FallbackSuggested {
+                        is_captcha: false,
+                        reason: reason.into(),
+                    },
+                ));
+            }
+            WireGuardE2eOutcome::NoHandshake => {
+                probe_warning = Some(
+                    "Perfil salvo, mas sem resposta UDP 51820 no teste rápido (verifique firewall/operadora ou clique em Testar conexão)."
+                        .into(),
+                );
+            }
+            WireGuardE2eOutcome::Unavailable(_) => {}
+        }
+    }
+
     let profiles_dir = data_dir.join("profiles");
-    let filename = format!("proton-{}.conf", sanitize_profile_slug(&best_server.name));
+    let filename = format!("proton-{}.conf", sanitize_profile_slug(&selected.name));
     let dest = profiles_dir.join(&filename);
     let tmp = unique_temp_path(&dest);
     if let Err(e) = fs::write(&tmp, conf_text.as_bytes()) {
@@ -3174,13 +3313,14 @@ fn finish_authenticated_profile(
     Ok(ProtonGeneratedProfile {
         profile_path: dest,
         summary,
-        server_name: best_server.name,
-        country: best_server.country,
-        city: best_server.city,
-        distance_km: best_server.distance_km,
-        measured_rtt_ms: best_server.measured_rtt_ms,
+        server_name: selected.name,
+        country: selected.country,
+        city: selected.city,
+        distance_km: selected.distance_km,
+        measured_rtt_ms: selected.measured_rtt_ms,
         session_saved,
         account_label,
+        probe_warning,
     })
 }
 
@@ -4416,6 +4556,41 @@ WO4BAMcm1u02t4VKw++ttECPt+HUgPUq5pqQWe5Q2cW4TMsE\n\
         assert_eq!(ok.code, PROTON_CODE_OK);
         let missing: ProtonCodeProbe = serde_json::from_slice(br#"{"Other":1}"#).unwrap();
         assert_eq!(missing.code, 0);
+    }
+
+    #[test]
+    fn format_proton_device_name_uses_seed_prefix_hex() {
+        let mut seed = [0u8; 32];
+        seed[0] = 0x0a;
+        seed[1] = 0xfe;
+        assert_eq!(format_proton_device_name(&seed), "ShareCordBR-0afe");
+    }
+
+    #[test]
+    fn pick_ranked_servers_deduplicates_ips_and_caps_at_three() {
+        let make = |name: &str, ip: &str, dist: u32| ProtonServer {
+            name: name.into(),
+            country: "US".into(),
+            city: "Miami".into(),
+            score_x100: 100,
+            load: 20,
+            distance_km: dist,
+            measured_rtt_ms: None,
+            entry_ip: ip.into(),
+            public_key: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBAAE=".into(),
+        };
+        let ranked = pick_ranked_servers_for_brazil(vec![
+            make("US-FREE#1", "not-an-ip", 6500),
+            make("US-FREE#2", "not-an-ip-2", 6600),
+            make("US-FREE#2-dup", "not-an-ip", 6650),
+            make("US-FREE#3", "not-an-ip-3", 6700),
+            make("US-FREE#4", "not-an-ip-4", 6800),
+        ]);
+        assert_eq!(ranked.len(), 3);
+        assert_eq!(ranked[0].name, "US-FREE#1");
+        assert_eq!(ranked[1].name, "US-FREE#2");
+        assert_eq!(ranked[2].name, "US-FREE#3");
+        assert!(pick_ranked_servers_for_brazil(Vec::new()).is_empty());
     }
 
     #[test]

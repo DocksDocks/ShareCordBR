@@ -8,15 +8,19 @@ use crate::routes::{
 };
 use crate::settings::{SingBoxAssets, atomic_replace_file, unique_temp_path};
 use crate::singbox::{
-    TUN_INTERFACE_NAME, build_singbox_config, serialize_singbox_config_bytes,
+    ProbeInboundConfig, TUN_INTERFACE_NAME, build_singbox_config, inject_probe_inbound,
+    serialize_singbox_config_bytes, serialize_wg_probe_config_bytes,
     validate_config_bytes_with_singbox, verify_and_lock_singbox, verify_singbox_binary,
 };
 use crate::wireguard::WireGuardConfig;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
+use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -47,6 +51,10 @@ pub struct DaemonStatus {
     pub endpoint: String,
     pub error: Option<String>,
     pub updated_unix_ms: u64,
+    #[serde(default)]
+    pub wg_e2e_ok: Option<bool>,
+    #[serde(default)]
+    pub wg_e2e_rtt_ms: Option<u32>,
 }
 
 fn unix_ms() -> u64 {
@@ -69,8 +77,53 @@ pub fn status_file_path(data_dir: &Path) -> PathBuf {
     runtime_dir(data_dir).join("daemon-status.json")
 }
 
+pub fn daemon_diag_log_path(data_dir: &Path) -> PathBuf {
+    runtime_dir(data_dir).join("daemon-diag.txt")
+}
+
+fn write_daemon_diag_log(
+    data_dir: &Path,
+    lines: &[String],
+    stderr_buf: Option<&Arc<Mutex<VecDeque<String>>>>,
+) {
+    let path = daemon_diag_log_path(data_dir);
+    let mut out = String::with_capacity(2048);
+    for line in lines {
+        out.push_str(line);
+        out.push('\n');
+    }
+    if let Some(buf) = stderr_buf
+        && let Ok(guard) = buf.lock()
+        && !guard.is_empty()
+    {
+        out.push_str("--- sing-box stderr (tail) ---\n");
+        for line in guard.iter() {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    let tmp = unique_temp_path(&path);
+    if let Err(e) = fs::write(&tmp, out.as_bytes()) {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            let _ = fs::create_dir_all(runtime_dir(data_dir));
+            if fs::write(&tmp, out.as_bytes()).is_err() {
+                return;
+            }
+        } else {
+            return;
+        }
+    }
+    if atomic_replace_file(&tmp, &path).is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
 pub fn stop_signal_path(data_dir: &Path) -> PathBuf {
     runtime_dir(data_dir).join("stop.signal")
+}
+
+pub fn probe_signal_path(data_dir: &Path) -> PathBuf {
+    runtime_dir(data_dir).join("probe.signal")
 }
 
 pub fn stop_run_signal_path(data_dir: &Path, run_id: &str) -> PathBuf {
@@ -159,6 +212,7 @@ pub fn cleanup_stale_runtime_unchecked(data_dir: &Path) {
             if (s.starts_with("sing-box") && s.ends_with(".json"))
                 || (s.starts_with("daemon-routes") && s.ends_with(".json"))
                 || (s.starts_with("stop") && s.ends_with(".signal"))
+                || s == "probe.signal"
             {
                 let p = entry.path();
                 if s.starts_with("sing-box") {
@@ -246,6 +300,8 @@ fn make_status(
         endpoint,
         error,
         updated_unix_ms: unix_ms(),
+        wg_e2e_ok: None,
+        wg_e2e_rtt_ms: None,
     }
 }
 
@@ -602,6 +658,10 @@ mod win_ipc {
 
     pub fn ready_event_name_for_run(run_id: &str) -> String {
         format!(r"Local\ShareCordBR-Ready-{run_id}")
+    }
+
+    pub fn probe_event_name_for_run(run_id: &str) -> String {
+        format!(r"Local\ShareCordBR-Probe-{run_id}")
     }
 
     pub const GLOBAL_STOP_EVENT: &str = r"Local\ShareCordBR-Stop";
@@ -1258,7 +1318,7 @@ fn wait_for_daemon_ready(
     mut local_child: Option<&mut Child>,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(26);
     let stop_run_file = stop_run_signal_path(data_dir, run_id);
 
     let signal_stop_and_wait = |elev: Option<&ElevatedChild>, loc: &mut Option<&mut Child>| {
@@ -1666,9 +1726,16 @@ impl StderrDrain {
     }
 }
 
+fn spawn_stderr_drain(stderr: Option<std::process::ChildStderr>) -> StderrDrain {
+    spawn_stderr_drain_with_handshake(stderr, None)
+}
+
 /// Lossy UTF-8 byte reader with 4 KiB line cap so localized pt-BR Windows-1252 error strings
 /// never terminate the stderr drain pipe early.
-fn spawn_stderr_drain(stderr: Option<std::process::ChildStderr>) -> StderrDrain {
+fn spawn_stderr_drain_with_handshake(
+    stderr: Option<std::process::ChildStderr>,
+    handshake_flag: Option<Arc<AtomicBool>>,
+) -> StderrDrain {
     let lines = Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_RING_CAP)));
     let done = Arc::new((Mutex::new(false), Condvar::new()));
     let Some(mut stream) = stderr else {
@@ -1691,6 +1758,13 @@ fn spawn_stderr_drain(stderr: Option<std::process::ChildStderr>) -> StderrDrain 
                 let lossy = String::from_utf8_lossy(raw);
                 let trimmed = lossy.trim();
                 if !trimmed.is_empty() {
+                    if let Some(ref flag) = handshake_flag
+                        && trimmed
+                            .to_ascii_lowercase()
+                            .contains("received handshake response")
+                    {
+                        flag.store(true, Ordering::Release);
+                    }
                     let cleaned = truncate_chars(trimmed, STDERR_LINE_MAX_CHARS);
                     if let Ok(mut guard) = ring.lock() {
                         if guard.len() >= STDERR_RING_CAP {
@@ -1755,6 +1829,300 @@ fn format_singbox_failure(prefix: &str, stderr_buf: &Arc<Mutex<VecDeque<String>>
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WireGuardE2eOutcome {
+    Working { rtt_ms: u32 },
+    HandshakeOkNoData,
+    NoHandshake,
+    Unavailable(String),
+}
+
+fn allocate_probe_inbound() -> Result<ProbeInboundConfig, String> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("Falha ao reservar porta local de teste: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("Falha ao obter porta local de teste: {e}"))?
+        .port();
+    drop(listener);
+
+    let mut user_bytes = [0u8; 16];
+    let mut pass_bytes = [0u8; 16];
+    getrandom::fill(&mut user_bytes)
+        .and_then(|()| getrandom::fill(&mut pass_bytes))
+        .map_err(|_| "Falha ao gerar credencial local temporária para teste.".to_owned())?;
+
+    let mut username = Zeroizing::new(String::with_capacity(32));
+    for b in user_bytes {
+        let _ = write!(&mut *username, "{b:02x}");
+    }
+    let mut password = Zeroizing::new(String::with_capacity(32));
+    for b in pass_bytes {
+        let _ = write!(&mut *password, "{b:02x}");
+    }
+    Ok(ProbeInboundConfig {
+        port,
+        username,
+        password,
+    })
+}
+
+pub(crate) fn parse_http_status_code(resp: &[u8]) -> Option<u16> {
+    let end = resp
+        .iter()
+        .position(|&b| b == b'\r' || b == b'\n')
+        .unwrap_or(resp.len());
+    let line = std::str::from_utf8(&resp[..end]).ok()?;
+    let rest = line
+        .strip_prefix("HTTP/1.1 ")
+        .or_else(|| line.strip_prefix("HTTP/1.0 "))?;
+    if rest.len() < 3 || !rest.as_bytes()[..3].iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    rest[..3].parse::<u16>().ok()
+}
+
+pub(crate) fn is_remote_http_success(code: u16) -> bool {
+    matches!(code, 200 | 204 | 301 | 302 | 307 | 308)
+}
+
+fn probe_http_via_proxy(
+    probe: &ProbeInboundConfig,
+    target_ip: &str,
+    host_header: &str,
+    deadline: Instant,
+    should_abort: &mut dyn FnMut() -> bool,
+) -> Result<u32, &'static str> {
+    let proxy_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, probe.port));
+    let mut stream = loop {
+        if should_abort() {
+            return Err("aborted");
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err("timeout");
+        }
+        let connect_slice = deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(250));
+        match TcpStream::connect_timeout(&proxy_addr, connect_slice) {
+            Ok(s) => break s,
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                thread::sleep(Duration::from_millis(30));
+            }
+            Err(_) => return Err("connect_failed"),
+        }
+    };
+
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+
+    let mut raw_creds = Zeroizing::new(String::with_capacity(
+        probe.username.len() + 1 + probe.password.len(),
+    ));
+    raw_creds.push_str(probe.username.as_str());
+    raw_creds.push(':');
+    raw_creds.push_str(probe.password.as_str());
+    let auth_b64 = Zeroizing::new(BASE64.encode(raw_creds.as_bytes()));
+    let mut req = Zeroizing::new(String::with_capacity(192 + auth_b64.len()));
+    let _ = write!(
+        &mut *req,
+        "HEAD http://{target_ip}/ HTTP/1.1\r\nHost: {host_header}\r\nProxy-Authorization: Basic {}\r\nConnection: close\r\n\r\n",
+        auth_b64.as_str()
+    );
+
+    let rtt_start = Instant::now();
+    if stream.write_all(req.as_bytes()).is_err() {
+        return Err("write_failed");
+    }
+
+    let mut buf = [0u8; 512];
+    let mut total = 0usize;
+    loop {
+        if should_abort() {
+            return Err("aborted");
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err("timeout");
+        }
+        let read_slice = deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(200));
+        let _ = stream.set_read_timeout(Some(read_slice));
+        match stream.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n;
+                if memchr::memchr(b'\n', &buf[..total]).is_some() || total == buf.len() {
+                    break;
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => return Err("read_failed"),
+        }
+    }
+
+    if total == 0 {
+        return Err("eof");
+    }
+    let Some(code) = parse_http_status_code(&buf[..total]) else {
+        return Err("bad_http");
+    };
+    if !is_remote_http_success(code) {
+        return Err("proxy_error");
+    }
+    Ok(rtt_start.elapsed().as_millis().min(u128::from(u32::MAX)) as u32)
+}
+
+fn probe_wg_through_live_proxy(
+    probe: &ProbeInboundConfig,
+    extra_ip: Option<IpAddr>,
+    total_budget: Duration,
+    should_abort: &mut dyn FnMut() -> bool,
+) -> Option<u32> {
+    let mut targets: Vec<(String, &'static str)> = vec![
+        ("1.1.1.1".to_owned(), "1.1.1.1"),
+        ("1.0.0.1".to_owned(), "1.0.0.1"),
+    ];
+    if let Some(IpAddr::V4(v4)) = extra_ip {
+        let s = v4.to_string();
+        if s != "1.1.1.1" && s != "1.0.0.1" {
+            targets.push((s, "discord.com"));
+        }
+    }
+
+    let overall_deadline = Instant::now() + total_budget;
+    let first_budget = total_budget.mul_f64(0.55).min(Duration::from_millis(3200));
+
+    for (idx, (ip, host)) in targets.iter().enumerate() {
+        if should_abort() {
+            return None;
+        }
+        let now = Instant::now();
+        if now >= overall_deadline {
+            return None;
+        }
+        let remaining_total = overall_deadline.saturating_duration_since(now);
+        let remaining_targets = (targets.len() - idx) as u32;
+        let slice = if idx == 0 {
+            first_budget.min(remaining_total)
+        } else {
+            remaining_total
+                .checked_div(remaining_targets)
+                .unwrap_or(remaining_total)
+        };
+        let target_deadline = (now + slice).min(overall_deadline);
+        if let Ok(rtt_ms) = probe_http_via_proxy(probe, ip, host, target_deadline, should_abort) {
+            return Some(rtt_ms);
+        }
+    }
+    None
+}
+
+/// Spawns a temporary no-TUN / no-admin `sing-box` instance to verify that `wg-out` completes
+/// the WireGuard handshake AND passes real internet data end-to-end.
+pub fn probe_wireguard_e2e(
+    wg: &WireGuardConfig,
+    singbox_exe: &Path,
+    manifest_path: &Path,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> WireGuardE2eOutcome {
+    let verified_guard = match verify_and_lock_singbox(singbox_exe, manifest_path) {
+        Ok(g) => g,
+        Err(e) => return WireGuardE2eOutcome::Unavailable(e),
+    };
+    let probe = match allocate_probe_inbound() {
+        Ok(p) => p,
+        Err(e) => return WireGuardE2eOutcome::Unavailable(e),
+    };
+    let peer_ip = resolve_peer_ip_bounded(&wg.peer.endpoint_host, DIAG_DNS_TIMEOUT, cancel);
+    let uplink_mtu = peer_ip.and_then(query_uplink_mtu);
+    let config_bytes = match serialize_wg_probe_config_bytes(wg, peer_ip, uplink_mtu, &probe, None)
+    {
+        Ok(b) => b,
+        Err(e) => return WireGuardE2eOutcome::Unavailable(e),
+    };
+
+    let mut cmd = Command::new(verified_guard.path());
+    cmd.args(["run", "-c", "stdin", "--disable-color"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .env("GOGC", "200")
+        .env("GOMEMLIMIT", "64MiB")
+        .env("GOMAXPROCS", "2")
+        .env_remove("GODEBUG");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return WireGuardE2eOutcome::Unavailable(format!(
+                "Falha ao iniciar teste sing-box: {e}"
+            ));
+        }
+    };
+    drop(verified_guard);
+    let _job = JobGuard::attach(&child);
+
+    let saw_handshake = Arc::new(AtomicBool::new(false));
+    let stderr_drain =
+        spawn_stderr_drain_with_handshake(child.stderr.take(), Some(Arc::clone(&saw_handshake)));
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(&config_bytes);
+        let _ = stdin.flush();
+    }
+    drop(config_bytes);
+
+    let mut exited_early = false;
+    let rtt_opt = probe_wg_through_live_proxy(&probe, None, timeout, &mut || {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return true;
+        }
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            exited_early = true;
+            return true;
+        }
+        false
+    });
+
+    if !exited_early && matches!(child.try_wait(), Ok(Some(_))) {
+        exited_early = true;
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    stderr_drain.wait_briefly(Duration::from_millis(80));
+
+    if let Some(rtt_ms) = rtt_opt {
+        WireGuardE2eOutcome::Working { rtt_ms }
+    } else if exited_early {
+        WireGuardE2eOutcome::Unavailable(format_singbox_failure(
+            "sing-box encerrou durante o teste",
+            &stderr_drain.lines,
+        ))
+    } else if saw_handshake.load(Ordering::Acquire) {
+        WireGuardE2eOutcome::HandshakeOkNoData
+    } else {
+        WireGuardE2eOutcome::NoHandshake
+    }
+}
+
 fn parse_route_addresses_from_config_bytes(bytes: &[u8]) -> Option<Vec<IpPrefix>> {
     #[derive(Deserialize)]
     struct CfgPeek {
@@ -1794,6 +2162,8 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
     );
     let stop_file = stop_signal_path(&args.state_dir);
     let stop_run_file = stop_run_signal_path(&args.state_dir, &args.run_id);
+    let probe_signal = probe_signal_path(&args.state_dir);
+    let _ = fs::remove_file(&probe_signal);
 
     #[cfg(windows)]
     let _daemon_mutex = match win_ipc::try_acquire_daemon_mutex() {
@@ -1819,6 +2189,12 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
     #[cfg(windows)]
     let ready_event = if !args.run_id.is_empty() {
         win_ipc::create_shared_event(&win_ipc::ready_event_name_for_run(&args.run_id), true)
+    } else {
+        None
+    };
+    #[cfg(windows)]
+    let probe_event_run = if !args.run_id.is_empty() {
+        win_ipc::create_shared_event(&win_ipc::probe_event_name_for_run(&args.run_id), false)
     } else {
         None
     };
@@ -1863,6 +2239,21 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
     let peer_ip = args
         .peer_ip
         .or_else(|| resolve_endpoint_host(&status_doc.endpoint));
+
+    // Resolve Discord hosts BEFORE spawning sing-box so we can inject `probe-in` allowlist in RAM.
+    let resolved_for_bypass = resolve_discord_hosts_cached_for(true, None);
+    let gateway_probe_ip = resolved_for_bypass
+        .gateway_ips
+        .iter()
+        .copied()
+        .find(|ip| ip.is_ipv4())
+        .unwrap_or(IpAddr::V4(Ipv4Addr::new(162, 159, 135, 232)));
+    let probe_cfg = allocate_probe_inbound().ok();
+    let config_bytes = match probe_cfg.as_ref() {
+        Some(probe) => inject_probe_inbound(&config_bytes, probe, Some(gateway_probe_ip))
+            .unwrap_or(config_bytes),
+        None => config_bytes,
+    };
 
     #[cfg(windows)]
     let if_watcher = win_ipc::IpInterfaceWatcher::new();
@@ -1942,7 +2333,8 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
         false
     };
 
-    let adapter_deadline = Instant::now() + Duration::from_secs(12);
+    let daemon_start = Instant::now();
+    let adapter_deadline = daemon_start + Duration::from_secs(12);
     let mut route_ctrl = loop {
         if should_stop() {
             let _ = child.kill();
@@ -1968,6 +2360,16 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
                 status_doc.error = Some(err.clone());
                 status_doc.updated_unix_ms = unix_ms();
                 status_writer.write(&status_doc);
+                write_daemon_diag_log(
+                    &args.state_dir,
+                    &[
+                        format!("ts_ms={}", unix_ms()),
+                        format!("phase=startup_exit mode={}", args.mode.cli_value()),
+                        format!("endpoint={}", args.endpoint),
+                        format!("error={err}"),
+                    ],
+                    Some(&stderr_drain.lines),
+                );
                 signal_ready();
                 return Err(err);
             }
@@ -1985,8 +2387,8 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
         }
 
         match RouteController::try_open_adapter(TUN_INTERFACE_NAME) {
-            Ok(Some(ctrl)) => break ctrl,
-            Ok(None) => {}
+            Ok(Some(ctrl)) if ctrl.is_adapter_up() => break ctrl,
+            Ok(_) => {}
             Err(err) => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -2009,6 +2411,16 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
             status_doc.error = Some(err.clone());
             status_doc.updated_unix_ms = unix_ms();
             status_writer.write(&status_doc);
+            write_daemon_diag_log(
+                &args.state_dir,
+                &[
+                    format!("ts_ms={}", unix_ms()),
+                    format!("phase=adapter_timeout mode={}", args.mode.cli_value()),
+                    format!("endpoint={}", args.endpoint),
+                    format!("error={err}"),
+                ],
+                Some(&stderr_drain.lines),
+            );
             signal_ready();
             return Err(err);
         }
@@ -2027,8 +2439,8 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
     };
     #[cfg(windows)]
     drop(if_watcher);
+    let adapter_ms = daemon_start.elapsed().as_millis();
 
-    let resolved_for_bypass = resolve_discord_hosts_cached_for(true, None);
     let (base_split_routes, full_static_prefixes) = match (args.mode, cfg_prefixes) {
         (RoutingMode::Full, Some(full)) => (Vec::new(), full),
         (RoutingMode::SplitVoiceBr, Some(base)) => (base, Vec::new()),
@@ -2065,6 +2477,7 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
         }
     }
 
+    let fib_start = Instant::now();
     if args.mode == RoutingMode::SplitVoiceBr {
         let mut bypass_now = base_bypass_ips.clone();
         for vip in splitter.active_voice_ips() {
@@ -2078,10 +2491,223 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
             status_doc.error = Some(err.clone());
             status_doc.updated_unix_ms = unix_ms();
             status_writer.write(&status_doc);
+            write_daemon_diag_log(
+                &args.state_dir,
+                &[
+                    format!("ts_ms={}", unix_ms()),
+                    format!("phase=sync_split_failed mode={}", args.mode.cli_value()),
+                    format!("endpoint={}", args.endpoint),
+                    format!("phys_gw={}", route_ctrl.physical_gateway_summary()),
+                    format!("error={err}"),
+                ],
+                Some(&stderr_drain.lines),
+            );
             signal_ready();
             return Err(err);
         }
+    } else {
+        // In Full mode, wait until sing-box `auto_route` actually installs gateway FIB routes.
+        let route_deadline = Instant::now() + Duration::from_secs(6);
+        while !route_ctrl.routes_ip_via_adapter(gateway_probe_ip) {
+            if should_stop() {
+                let _ = child.kill();
+                let _ = child.wait();
+                route_ctrl.clear();
+                let _ = fs::remove_file(&stop_file);
+                if stop_run_file != stop_file {
+                    let _ = fs::remove_file(&stop_run_file);
+                }
+                status_doc.active = false;
+                status_doc.error = Some("Conexão cancelada.".into());
+                status_doc.updated_unix_ms = unix_ms();
+                status_writer.write(&status_doc);
+                signal_ready();
+                return Err("Conexão cancelada.".into());
+            }
+            if let Ok(Some(status)) = child.try_wait() {
+                stderr_drain.wait_briefly(Duration::from_millis(80));
+                let err = format_singbox_failure(
+                    &format!("sing-box encerrou ao configurar rotas ({status})"),
+                    &stderr_drain.lines,
+                );
+                route_ctrl.clear();
+                status_doc.error = Some(err.clone());
+                status_doc.updated_unix_ms = unix_ms();
+                status_writer.write(&status_doc);
+                signal_ready();
+                return Err(err);
+            }
+            if Instant::now() >= route_deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
     }
+    let route_verified = route_ctrl.routes_ip_via_adapter(gateway_probe_ip);
+    let fib_ms = fib_start.elapsed().as_millis();
+
+    // Stage 3: real end-to-end `wg-out` data-plane barrier via loopback `probe-in`.
+    let dataplane_start = Instant::now();
+    let mut wg_e2e_ok: Option<bool> = None;
+    let mut wg_e2e_rtt_ms: Option<u32> = None;
+    if route_verified && let Some(ref probe) = probe_cfg {
+        let mut early_exit_status = None;
+        let probed_rtt = probe_wg_through_live_proxy(
+            probe,
+            Some(gateway_probe_ip),
+            Duration::from_secs(6),
+            &mut || {
+                if should_stop() {
+                    return true;
+                }
+                if let Ok(Some(st)) = child.try_wait() {
+                    early_exit_status = Some(st);
+                    return true;
+                }
+                false
+            },
+        );
+        if should_stop() {
+            let _ = child.kill();
+            let _ = child.wait();
+            route_ctrl.clear();
+            let _ = fs::remove_file(&stop_file);
+            if stop_run_file != stop_file {
+                let _ = fs::remove_file(&stop_run_file);
+            }
+            let _ = fs::remove_file(&probe_signal);
+            status_doc.active = false;
+            status_doc.error = Some("Conexão cancelada.".into());
+            status_doc.updated_unix_ms = unix_ms();
+            status_writer.write(&status_doc);
+            signal_ready();
+            return Err("Conexão cancelada.".into());
+        }
+        if early_exit_status.is_none()
+            && let Ok(Some(st)) = child.try_wait()
+        {
+            early_exit_status = Some(st);
+        }
+        if let Some(status) = early_exit_status {
+            stderr_drain.wait_briefly(Duration::from_millis(80));
+            let err = format_singbox_failure(
+                &format!("sing-box encerrou durante verificacao ({status})"),
+                &stderr_drain.lines,
+            );
+            route_ctrl.clear();
+            let _ = fs::remove_file(&probe_signal);
+            status_doc.error = Some(err.clone());
+            status_doc.updated_unix_ms = unix_ms();
+            status_writer.write(&status_doc);
+            signal_ready();
+            return Err(err);
+        }
+        let Some(rtt_ms) = probed_rtt else {
+            let dataplane_ms = dataplane_start.elapsed().as_millis();
+            let phys_gw_summary = route_ctrl.physical_gateway_summary();
+            let _ = child.kill();
+            let _ = child.wait();
+            route_ctrl.clear();
+            let _ = fs::remove_file(&stop_file);
+            if stop_run_file != stop_file {
+                let _ = fs::remove_file(&stop_run_file);
+            }
+            let _ = fs::remove_file(&probe_signal);
+            let err = "O túnel WireGuard iniciou, mas não houve passagem de dados pela internet (possível bloqueio/limite de 1 aparelho na conta Proton Free, certificado expirado ou UDP bloqueado). Clique em Proton → Atualizar servidor mais rápido ou use Testar conexão.".to_owned();
+            write_daemon_diag_log(
+                &args.state_dir,
+                &[
+                    format!("ts_ms={}", unix_ms()),
+                    format!("phase=wg_e2e_failed mode={}", args.mode.cli_value()),
+                    format!("run_id={}", args.run_id),
+                    format!("endpoint={}", args.endpoint),
+                    format!(
+                        "peer_ip={}",
+                        peer_ip.map_or_else(|| "none".into(), |ip| ip.to_string())
+                    ),
+                    format!("phys_gw={phys_gw_summary}"),
+                    format!("gateway_probe_ip={gateway_probe_ip}"),
+                    format!("adapter_ms={adapter_ms} fib_ms={fib_ms} dataplane_ms={dataplane_ms}"),
+                    format!("route_verified={route_verified} wg_e2e_ok=false"),
+                    format!("error={err}"),
+                ],
+                Some(&stderr_drain.lines),
+            );
+            status_doc.active = false;
+            status_doc.wg_e2e_ok = Some(false);
+            status_doc.wg_e2e_rtt_ms = None;
+            status_doc.error = Some(err.clone());
+            status_doc.updated_unix_ms = unix_ms();
+            status_writer.write(&status_doc);
+            signal_ready();
+            return Err(err);
+        };
+        wg_e2e_ok = Some(true);
+        wg_e2e_rtt_ms = Some(rtt_ms);
+    }
+
+    // Brief cancellable settle so Windows NLA finishes propagating routes after E2E proof.
+    let settle_ms = if wg_e2e_ok == Some(true) { 250 } else { 450 };
+    let settle_deadline = Instant::now() + Duration::from_millis(settle_ms);
+    while Instant::now() < settle_deadline {
+        if should_stop() {
+            let _ = child.kill();
+            let _ = child.wait();
+            route_ctrl.clear();
+            let _ = fs::remove_file(&stop_file);
+            if stop_run_file != stop_file {
+                let _ = fs::remove_file(&stop_run_file);
+            }
+            let _ = fs::remove_file(&probe_signal);
+            status_doc.active = false;
+            status_doc.error = Some("Conexão cancelada.".into());
+            status_doc.updated_unix_ms = unix_ms();
+            status_writer.write(&status_doc);
+            signal_ready();
+            return Err("Conexão cancelada.".into());
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            stderr_drain.wait_briefly(Duration::from_millis(80));
+            let err = format_singbox_failure(
+                &format!("sing-box encerrou antes de estabilizar ({status})"),
+                &stderr_drain.lines,
+            );
+            route_ctrl.clear();
+            let _ = fs::remove_file(&probe_signal);
+            status_doc.error = Some(err.clone());
+            status_doc.updated_unix_ms = unix_ms();
+            status_writer.write(&status_doc);
+            signal_ready();
+            return Err(err);
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let dataplane_ms = dataplane_start.elapsed().as_millis();
+
+    let phys_gw_summary = route_ctrl.physical_gateway_summary();
+    let active_diag_lines = vec![
+        format!("ts_ms={}", unix_ms()),
+        format!("phase=active mode={}", args.mode.cli_value()),
+        format!("run_id={}", args.run_id),
+        format!("endpoint={}", args.endpoint),
+        format!(
+            "peer_ip={}",
+            peer_ip.map_or_else(|| "none".into(), |ip| ip.to_string())
+        ),
+        format!("phys_gw={phys_gw_summary}"),
+        format!("gateway_probe_ip={gateway_probe_ip}"),
+        format!("adapter_ms={adapter_ms} fib_ms={fib_ms} dataplane_ms={dataplane_ms}"),
+        format!(
+            "route_verified={route_verified} wg_e2e_ok={} wg_e2e_rtt_ms={}",
+            wg_e2e_ok.map_or_else(|| "none".into(), |v| v.to_string()),
+            wg_e2e_rtt_ms.map_or_else(|| "none".into(), |v| v.to_string())
+        ),
+    ];
+    write_daemon_diag_log(
+        &args.state_dir,
+        &active_diag_lines,
+        Some(&stderr_drain.lines),
+    );
 
     #[cfg(windows)]
     let mut dir_watchers: Vec<win_ipc::DirWatcher> = tailer
@@ -2096,11 +2722,14 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
     let mut desired_buf: Vec<IpPrefix> = Vec::with_capacity(base_split_routes.len() + 32);
     let mut bypass_buf: Vec<IpAddr> = Vec::with_capacity(base_bypass_ips.len() + 8);
     let mut last_rescan = Instant::now();
+    let mut probe_requested = false;
 
     status_doc.active = true;
     status_doc.active_stream_routes = 0;
     status_doc.extra_media_routes = 0;
     status_doc.error = None;
+    status_doc.wg_e2e_ok = wg_e2e_ok;
+    status_doc.wg_e2e_rtt_ms = wg_e2e_rtt_ms;
     status_doc.updated_unix_ms = unix_ms();
     status_writer.write(&status_doc);
     signal_ready();
@@ -2124,6 +2753,23 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
             Err(e) => {
                 exit_err = Some(format!("Erro monitorando sing-box: {e}"));
                 break;
+            }
+        }
+
+        if probe_requested || probe_signal.exists() {
+            probe_requested = false;
+            let _ = fs::remove_file(&probe_signal);
+            if let Some(ref probe) = probe_cfg {
+                let res = probe_wg_through_live_proxy(
+                    probe,
+                    Some(gateway_probe_ip),
+                    Duration::from_secs(4),
+                    &mut || should_stop() || matches!(child.try_wait(), Ok(Some(_))),
+                );
+                status_doc.wg_e2e_ok = Some(res.is_some());
+                status_doc.wg_e2e_rtt_ms = res;
+                status_doc.updated_unix_ms = unix_ms();
+                status_writer.write(&status_doc);
             }
         }
 
@@ -2216,13 +2862,18 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
             use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
             use windows_sys::Win32::System::Threading::WaitForMultipleObjects;
 
-            let mut handles: Vec<HANDLE> = Vec::with_capacity(3 + dir_watchers.len());
+            let mut handles: Vec<HANDLE> = Vec::with_capacity(4 + dir_watchers.len());
             if let Some(ev) = &stop_event_run {
                 handles.push(ev.0);
             }
             if let Some(ev) = &stop_event_global {
                 handles.push(ev.0);
             }
+            let probe_idx = probe_event_run.as_ref().map(|ev| {
+                let i = handles.len();
+                handles.push(ev.0);
+                i
+            });
             handles.push(child.as_raw_handle() as HANDLE);
             let dir_start = handles.len();
             for dw in &dir_watchers {
@@ -2234,7 +2885,9 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
                 WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, wait_ms)
             };
             let idx = rc.wrapping_sub(WAIT_OBJECT_0) as usize;
-            if idx >= dir_start && idx < handles.len() {
+            if probe_idx == Some(idx) {
+                probe_requested = true;
+            } else if idx >= dir_start && idx < handles.len() {
                 let dw_idx = idx - dir_start;
                 dir_watchers[dw_idx].mark_signaled();
                 last_rescan = Instant::now() - Duration::from_secs(10);
@@ -2244,7 +2897,8 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
         thread::sleep(Duration::from_millis(u64::from(wait_ms)));
     }
 
-    // Kill sing-box FIRST, then clear routes for faster, cleaner Wintun teardown.
+    // Capture final adapter stats before stopping sing-box & clearing routes.
+    let final_stats = route_ctrl.stats();
     let _ = child.kill();
     let _ = child.wait();
     route_ctrl.clear();
@@ -2252,6 +2906,20 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
     if stop_run_file != stop_file {
         let _ = fs::remove_file(&stop_run_file);
     }
+    let _ = fs::remove_file(&probe_signal);
+
+    let mut exit_diag = active_diag_lines;
+    exit_diag.push(format!("exit_ts_ms={}", unix_ms()));
+    if let Some(st) = final_stats {
+        exit_diag.push(format!(
+            "final_rx_bytes={} final_tx_bytes={}",
+            st.in_octets, st.out_octets
+        ));
+    }
+    if let Some(ref e) = exit_err {
+        exit_diag.push(format!("exit_error={e}"));
+    }
+    write_daemon_diag_log(&args.state_dir, &exit_diag, Some(&stderr_drain.lines));
 
     status_doc.active = false;
     status_doc.active_stream_routes = 0;
@@ -2303,6 +2971,51 @@ pub struct TunnelDiagnosis {
     pub peer_udp_route_ok: bool,
     pub base_br_rtt_ms: Option<u128>,
     pub discord_tcp_rtt_ms: Option<u128>,
+    pub wg_e2e: Option<WireGuardE2eOutcome>,
+}
+
+fn request_live_daemon_probe(data_dir: &Path) -> Option<WireGuardE2eOutcome> {
+    let initial = read_daemon_status(data_dir)?;
+    if !initial.active {
+        return None;
+    }
+    let before_ms = initial.updated_unix_ms;
+    let run_id = initial.run_id.clone();
+    let probe_path = probe_signal_path(data_dir);
+    let _ = fs::create_dir_all(runtime_dir(data_dir));
+    let _ = fs::write(&probe_path, b"probe");
+    #[cfg(windows)]
+    if !run_id.is_empty() {
+        win_ipc::signal_named_event(&win_ipc::probe_event_name_for_run(&run_id));
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(4500);
+    while Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
+        let Some(st) = read_daemon_status(data_dir) else {
+            break;
+        };
+        if !st.active {
+            return Some(WireGuardE2eOutcome::NoHandshake);
+        }
+        if !probe_path.exists() && st.updated_unix_ms > before_ms {
+            return match st.wg_e2e_ok {
+                Some(true) => Some(WireGuardE2eOutcome::Working {
+                    rtt_ms: st.wg_e2e_rtt_ms.unwrap_or(0),
+                }),
+                Some(false) => Some(WireGuardE2eOutcome::HandshakeOkNoData),
+                None => None,
+            };
+        }
+    }
+    let _ = fs::remove_file(&probe_path);
+    match read_daemon_status(data_dir).and_then(|s| s.wg_e2e_ok.map(|ok| (ok, s.wg_e2e_rtt_ms))) {
+        Some((true, rtt)) => Some(WireGuardE2eOutcome::Working {
+            rtt_ms: rtt.unwrap_or(0),
+        }),
+        Some((false, _)) => Some(WireGuardE2eOutcome::HandshakeOkNoData),
+        None => None,
+    }
 }
 
 fn check_udp_route_to_peer(ip: IpAddr, port: u16) -> bool {
@@ -2338,6 +3051,34 @@ impl TunnelDiagnosis {
             .map_or_else(|| "falhou".into(), |ms| format!("{ms}ms"));
 
         if self.tunnel_active {
+            match &self.wg_e2e {
+                Some(WireGuardE2eOutcome::HandshakeOkNoData | WireGuardE2eOutcome::NoHandshake) => {
+                    return (
+                        "Túnel ativo, mas SEM passagem de dados pela internet (0 bytes). No Proton Free isso ocorre se a conta estiver conectada em outro aparelho/app ou o certificado bloqueou — desconecte outros aparelhos ou troque de servidor.".into(),
+                        true,
+                    );
+                }
+                Some(WireGuardE2eOutcome::Working { rtt_ms }) => {
+                    let rx_tx = match self.adapter_stats {
+                        Some(stats) => format!(
+                            " • RX {} / TX {}",
+                            format_bytes(stats.in_octets),
+                            format_bytes(stats.out_octets),
+                        ),
+                        None => String::new(),
+                    };
+                    let peer_str = self
+                        .peer_resolved_ip
+                        .map_or_else(|| "indef.".into(), |ip| ip.to_string());
+                    return (
+                        format!(
+                            "Túnel OK (dados validados em {rtt_ms}ms){rx_tx} • Peer {peer_str} • BR {br_str}"
+                        ),
+                        false,
+                    );
+                }
+                Some(WireGuardE2eOutcome::Unavailable(_)) | None => {}
+            }
             match self.adapter_stats {
                 Some(stats) if stats.in_octets == 0 => {
                     let msg = format!(
@@ -2371,6 +3112,31 @@ impl TunnelDiagnosis {
                     true,
                 );
             };
+            match &self.wg_e2e {
+                Some(WireGuardE2eOutcome::Working { rtt_ms }) => {
+                    return (
+                        format!(
+                            "WireGuard OK (dados validados em {rtt_ms}ms) • Peer {peer_ip} • BR {br_str} | Discord {discord_str}"
+                        ),
+                        false,
+                    );
+                }
+                Some(WireGuardE2eOutcome::HandshakeOkNoData) => {
+                    return (
+                        "Handshake WireGuard OK, mas o servidor não deixou passar dados (0 bytes). No Proton Free isso ocorre se a conta estiver conectada em outro aparelho/app ou o certificado bloqueou — troque de servidor ou baixe outro .conf.".into(),
+                        true,
+                    );
+                }
+                Some(WireGuardE2eOutcome::NoHandshake) => {
+                    return (
+                        format!(
+                            "Sem resposta de handshake WireGuard do peer {peer_ip} (UDP bloqueado pela rede/firewall ou chave revogada)."
+                        ),
+                        true,
+                    );
+                }
+                Some(WireGuardE2eOutcome::Unavailable(_)) | None => {}
+            }
             if !self.peer_udp_route_ok {
                 return (
                     format!(
@@ -2387,11 +3153,15 @@ impl TunnelDiagnosis {
     }
 }
 
-pub fn diagnose_tunnel(wg: &WireGuardConfig, data_dir: &Path) -> TunnelDiagnosis {
+pub fn diagnose_tunnel(
+    wg: &WireGuardConfig,
+    data_dir: &Path,
+    assets: Option<&SingBoxAssets>,
+) -> TunnelDiagnosis {
     let tunnel_active = read_daemon_status(data_dir).is_some_and(|s| s.active);
     let adapter_stats = query_adapter_stats(TUN_INTERFACE_NAME);
     let adapter_up = adapter_stats.is_some();
-    let (peer_resolved_ip, base_br_rtt_ms, discord_tcp_rtt_ms) = thread::scope(|scope| {
+    let (peer_resolved_ip, base_br_rtt_ms, discord_tcp_rtt_ms, wg_e2e) = thread::scope(|scope| {
         let h_peer =
             scope.spawn(|| resolve_peer_ip_bounded(&wg.peer.endpoint_host, DIAG_DNS_TIMEOUT, None));
         let h_br = scope.spawn(|| probe_direct_tcp_rtt("1.1.1.1", 443));
@@ -2402,10 +3172,26 @@ pub fn diagnose_tunnel(wg: &WireGuardConfig, data_dir: &Path) -> TunnelDiagnosis
                 probe_direct_tcp_rtt("discord.com", 443)
             }
         });
+        let h_e2e = scope.spawn(|| {
+            if tunnel_active {
+                request_live_daemon_probe(data_dir)
+            } else {
+                assets.map(|a| {
+                    probe_wireguard_e2e(
+                        wg,
+                        &a.exe_path,
+                        &a.manifest_path,
+                        Duration::from_secs(5),
+                        None,
+                    )
+                })
+            }
+        });
         (
             h_peer.join().unwrap_or(None),
             h_br.join().unwrap_or(None),
             h_dc.join().unwrap_or(None),
+            h_e2e.join().unwrap_or(None),
         )
     });
     // When tunnel is active, `sing-box` `stack: "mixed"` accepts discord.com TCP locally at 0 ms;
@@ -2428,7 +3214,238 @@ pub fn diagnose_tunnel(wg: &WireGuardConfig, data_dir: &Path) -> TunnelDiagnosis
         peer_udp_route_ok,
         base_br_rtt_ms,
         discord_tcp_rtt_ms: effective_rtt,
+        wg_e2e,
     }
+}
+
+fn redact_sensitive_log_line(line: &str) -> String {
+    let lower = line.to_ascii_lowercase();
+    for needle in [
+        "private_key",
+        "privatekey",
+        "preshared_key",
+        "presharedkey",
+        "authorization",
+        "access_token",
+        "refresh_token",
+        "\"token\"",
+        "\"secret\"",
+        "\"password\"",
+        "\"cookie\"",
+        "\"set-cookie\"",
+    ] {
+        if lower.contains(needle) {
+            return format!("[redacted line containing {needle}]");
+        }
+    }
+    line.to_owned()
+}
+
+fn find_newest_phoenix_log() -> Option<PathBuf> {
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)?;
+    let mut best: Option<(SystemTime, PathBuf)> = None;
+    for root in ["DiscordPhoenix", "DiscordDevelopment", "Discord"] {
+        let logs_dir = local.join(root).join("logs");
+        let direct = logs_dir.join("libdiscord.log");
+        if let Ok(meta) = fs::metadata(&direct)
+            && meta.is_file()
+            && let Ok(mtime) = meta.modified()
+            && best.as_ref().is_none_or(|(t, _)| mtime > *t)
+        {
+            best = Some((mtime, direct));
+        }
+        let Ok(entries) = fs::read_dir(&logs_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if !name.to_string_lossy().starts_with("process-") {
+                continue;
+            }
+            let cand = entry.path().join("libdiscord.log");
+            if let Ok(meta) = fs::metadata(&cand)
+                && meta.is_file()
+                && let Ok(mtime) = meta.modified()
+                && best.as_ref().is_none_or(|(t, _)| mtime > *t)
+            {
+                best = Some((mtime, cand));
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+fn append_phoenix_log_tail(out: &mut String, path: &Path) {
+    const MAX_READ_BYTES: u64 = 512 * 1024;
+    const MAX_LINES: usize = 120;
+    const MAX_OUT_BYTES: usize = 32 * 1024;
+    let Ok(mut file) = File::open(path) else {
+        let _ = writeln!(out, "(unable to open {})", path.display());
+        return;
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = len.saturating_sub(MAX_READ_BYTES);
+    if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
+        return;
+    }
+    let mut raw = Vec::new();
+    if file.read_to_end(&mut raw).is_err() {
+        return;
+    }
+    let text = String::from_utf8_lossy(&raw);
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| {
+            let l = line.to_ascii_lowercase();
+            l.contains("voice")
+                || l.contains("media")
+                || l.contains("ice")
+                || l.contains("stun")
+                || l.contains("transport")
+                || l.contains("error")
+                || l.contains("warn")
+                || l.contains("golive")
+                || l.contains("dave")
+                || l.contains("udp")
+        })
+        .collect();
+    let tail_start = lines.len().saturating_sub(MAX_LINES);
+    let _ = writeln!(out, "source={}", path.display());
+    let mut written = 0usize;
+    for line in &lines[tail_start..] {
+        let safe = redact_sensitive_log_line(line);
+        let clipped = truncate_chars(&safe, 400);
+        if written + clipped.len() + 1 > MAX_OUT_BYTES {
+            out.push_str("...(truncated at 32 KiB)\n");
+            break;
+        }
+        out.push_str(&clipped);
+        out.push('\n');
+        written += clipped.len() + 1;
+    }
+}
+
+/// Writes a sanitized diagnostic report (no private keys, preshared keys, passwords, or OAuth tokens).
+pub fn export_diagnostic_report(
+    data_dir: &Path,
+    settings: &crate::settings::AppSettings,
+    installs: &[DiscordInstallation],
+    assets: Option<&SingBoxAssets>,
+    out_path: &Path,
+) -> Result<PathBuf, String> {
+    let mut report = String::with_capacity(8192);
+    let _ = writeln!(report, "=== ShareCordBR Diagnostic Report ===");
+    let _ = writeln!(report, "version={}", env!("CARGO_PKG_VERSION"));
+    let _ = writeln!(report, "timestamp_unix_ms={}", unix_ms());
+    let _ = writeln!(report, "target_mode={:?}", settings.target_mode);
+    let _ = writeln!(report, "routing_mode={:?}", settings.routing_mode);
+    let _ = writeln!(
+        report,
+        "auto_restart_discord={}",
+        settings.auto_restart_discord
+    );
+    let _ = writeln!(report, "minimize_to_tray={}", settings.minimize_to_tray);
+
+    report.push_str("\n=== Active WireGuard Profile (sanitized) ===\n");
+    let loaded_wg = settings
+        .active_profile_path
+        .as_deref()
+        .and_then(|p| crate::wireguard::load_profile_file(p).ok().map(|w| (p, w)));
+    if let Some((path, ref wg)) = loaded_wg {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("profile.conf");
+        let sum = wg.summary(name);
+        let _ = writeln!(report, "profile_name={}", sum.profile_name);
+        let _ = writeln!(report, "endpoint={}", sum.endpoint_display);
+        let _ = writeln!(report, "effective_mtu={}", sum.effective_mtu);
+        let _ = writeln!(report, "has_ipv6={}", sum.has_ipv6);
+        let _ = writeln!(report, "client_addresses={:?}", sum.client_addresses);
+        let _ = writeln!(
+            report,
+            "location={:?}/{:?}/{:?}",
+            sum.country_code, sum.city, sum.server_name
+        );
+        let diag = diagnose_tunnel(wg, data_dir, assets);
+        let (summary, is_warn) = diag.format_summary();
+        report.push_str("\n=== Live Tunnel Diagnosis ===\n");
+        let _ = writeln!(report, "tunnel_active={}", diag.tunnel_active);
+        let _ = writeln!(report, "adapter_up={}", diag.adapter_up);
+        let _ = writeln!(report, "adapter_stats={:?}", diag.adapter_stats);
+        let _ = writeln!(report, "peer_resolved_ip={:?}", diag.peer_resolved_ip);
+        let _ = writeln!(report, "peer_udp_route_ok={}", diag.peer_udp_route_ok);
+        let _ = writeln!(report, "base_br_rtt_ms={:?}", diag.base_br_rtt_ms);
+        let _ = writeln!(report, "discord_tcp_rtt_ms={:?}", diag.discord_tcp_rtt_ms);
+        let _ = writeln!(report, "wg_e2e={:?}", diag.wg_e2e);
+        let _ = writeln!(report, "summary_warn={is_warn} summary={summary}");
+    } else {
+        report.push_str("(no active valid WireGuard profile loaded)\n");
+    }
+
+    report.push_str("\n=== daemon-status.json ===\n");
+    match fs::read_to_string(status_file_path(data_dir)) {
+        Ok(text) => {
+            report.push_str(&text);
+            if !text.ends_with('\n') {
+                report.push('\n');
+            }
+        }
+        Err(_) => report.push_str("(missing)\n"),
+    }
+
+    report.push_str("\n=== daemon-diag.txt ===\n");
+    match fs::read_to_string(daemon_diag_log_path(data_dir)) {
+        Ok(text) => {
+            report.push_str(&text);
+            if !text.ends_with('\n') {
+                report.push('\n');
+            }
+        }
+        Err(_) => report.push_str("(missing)\n"),
+    }
+
+    report.push_str("\n=== Detected Discord Installations ===\n");
+    for inst in installs {
+        let _ = writeln!(
+            report,
+            "kind={} version={} exe={} has_media_exe={} running={}",
+            inst.kind.label(),
+            inst.version,
+            inst.executable.display(),
+            inst.has_media_exe,
+            inst.running
+        );
+    }
+    let targets = collect_routing_targets(settings.target_mode, installs);
+    let _ = writeln!(report, "targets.process_paths={:?}", targets.process_paths);
+    let _ = writeln!(report, "targets.process_names={:?}", targets.process_names);
+    let _ = writeln!(
+        report,
+        "targets.process_path_regex={:?}",
+        targets.process_path_regex
+    );
+
+    report.push_str("\n=== Discord Phoenix Log Tail (filtered & redacted) ===\n");
+    if let Some(log_path) = find_newest_phoenix_log() {
+        append_phoenix_log_tail(&mut report, &log_path);
+    } else {
+        report.push_str("(no libdiscord.log found)\n");
+    }
+
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp = unique_temp_path(out_path);
+    fs::write(&tmp, report.as_bytes())
+        .map_err(|e| format!("Falha ao gravar relatório de diagnóstico: {e}"))?;
+    if let Err(e) = atomic_replace_file(&tmp, out_path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Falha ao finalizar relatório de diagnóstico: {e}"));
+    }
+    Ok(out_path.to_path_buf())
 }
 
 #[cfg(windows)]
@@ -2509,6 +3526,7 @@ mod tests {
             peer_udp_route_ok: true,
             base_br_rtt_ms: Some(12),
             discord_tcp_rtt_ms: Some(110),
+            wg_e2e: None,
         };
         let (msg, is_warn) = warn_diag.format_summary();
         assert!(is_warn);
@@ -2525,10 +3543,100 @@ mod tests {
             peer_udp_route_ok: true,
             base_br_rtt_ms: Some(11),
             discord_tcp_rtt_ms: Some(115),
+            wg_e2e: None,
         };
         let (ok_msg, ok_warn) = ok_diag.format_summary();
         assert!(!ok_warn);
         assert!(ok_msg.contains("RX 64.0 KB / TX 32.0 KB"));
+    }
+
+    #[test]
+    fn parse_http_status_and_remote_success_classification() {
+        assert_eq!(parse_http_status_code(b"HTTP/1.1 200 OK\r\n"), Some(200));
+        assert_eq!(
+            parse_http_status_code(b"HTTP/1.0 301 Moved Permanently\r\n"),
+            Some(301)
+        );
+        assert_eq!(
+            parse_http_status_code(b"HTTP/1.1 204 No Content\n"),
+            Some(204)
+        );
+        assert_eq!(
+            parse_http_status_code(b"HTTP/1.1 407 Proxy Auth\r\n"),
+            Some(407)
+        );
+        assert_eq!(
+            parse_http_status_code(b"HTTP/1.1 502 Bad Gateway\r\n"),
+            Some(502)
+        );
+        assert_eq!(parse_http_status_code(b"NOT_HTTP"), None);
+        assert_eq!(parse_http_status_code(b"HTTP/1.1 20"), None);
+
+        for code in [200, 204, 301, 302, 307, 308] {
+            assert!(is_remote_http_success(code), "expected {code} to succeed");
+        }
+        for code in [400, 403, 404, 407, 500, 502, 503, 504] {
+            assert!(!is_remote_http_success(code), "expected {code} to fail");
+        }
+    }
+
+    #[test]
+    fn diagnosis_summary_classifies_wg_e2e_outcomes() {
+        let jailed_active = TunnelDiagnosis {
+            tunnel_active: true,
+            adapter_up: true,
+            adapter_stats: Some(AdapterStats {
+                in_octets: 472_652,
+                out_octets: 472_964,
+            }),
+            peer_resolved_ip: Some("151.243.141.162".parse().unwrap()),
+            peer_udp_route_ok: true,
+            base_br_rtt_ms: Some(15),
+            discord_tcp_rtt_ms: Some(140),
+            wg_e2e: Some(WireGuardE2eOutcome::HandshakeOkNoData),
+        };
+        let (msg, warn) = jailed_active.format_summary();
+        assert!(
+            warn,
+            "active tunnel with 0 E2E data must warn even with RX > 0"
+        );
+        assert!(msg.contains("SEM passagem de dados"));
+
+        let working_active = TunnelDiagnosis {
+            wg_e2e: Some(WireGuardE2eOutcome::Working { rtt_ms: 145 }),
+            ..jailed_active.clone()
+        };
+        let (msg, warn) = working_active.format_summary();
+        assert!(!warn);
+        assert!(msg.contains("145ms"));
+        assert!(msg.contains("Túnel OK (dados validados"));
+
+        let jailed_inactive = TunnelDiagnosis {
+            tunnel_active: false,
+            wg_e2e: Some(WireGuardE2eOutcome::HandshakeOkNoData),
+            ..jailed_active.clone()
+        };
+        let (msg, warn) = jailed_inactive.format_summary();
+        assert!(warn);
+        assert!(msg.contains("Handshake WireGuard OK"));
+
+        let no_hs = TunnelDiagnosis {
+            tunnel_active: false,
+            wg_e2e: Some(WireGuardE2eOutcome::NoHandshake),
+            ..jailed_active.clone()
+        };
+        let (msg, warn) = no_hs.format_summary();
+        assert!(warn);
+        assert!(msg.contains("Sem resposta de handshake"));
+
+        let working_inactive = TunnelDiagnosis {
+            tunnel_active: false,
+            wg_e2e: Some(WireGuardE2eOutcome::Working { rtt_ms: 120 }),
+            ..jailed_active
+        };
+        let (msg, warn) = working_inactive.format_summary();
+        assert!(!warn);
+        assert!(msg.contains("WireGuard OK (dados validados em 120ms)"));
     }
 
     #[test]
@@ -2579,6 +3687,64 @@ mod tests {
             stop_run_signal_path(&dir, run_id).exists(),
             "per-run stop signal should be written on cancel"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_diagnostic_report_sanitizes_keys_and_writes_summary() {
+        use crate::discord::DiscordKind;
+        use crate::settings::AppSettings;
+
+        let dir = std::env::temp_dir().join(format!(
+            "sharecord-diag-test-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let conf_path = dir.join("proton-test.conf");
+        let secret_priv = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        let secret_psk = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=";
+        let conf_body = format!(
+            "[Interface]\nPrivateKey = {secret_priv}\nAddress = 10.2.0.2/32\n\n[Peer]\nPublicKey = CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=\nPresharedKey = {secret_psk}\nEndpoint = 185.159.157.2:51820\nAllowedIPs = 0.0.0.0/0\n"
+        );
+        fs::write(&conf_path, conf_body).unwrap();
+
+        let settings = AppSettings {
+            target_mode: TargetMode::Phoenix,
+            routing_mode: RoutingMode::Full,
+            active_profile_path: Some(conf_path),
+            ..AppSettings::default()
+        };
+        let installs = vec![DiscordInstallation {
+            kind: DiscordKind::PhoenixOfficial,
+            version: "2.0.101991".into(),
+            install_dir: dir.join("phoenix"),
+            executable: dir.join("phoenix").join("DiscordDevelopment.exe"),
+            helper_exes: vec![dir.join("phoenix").join("discord_media.exe")],
+            has_media_exe: true,
+            has_legacy_asar_patch: false,
+            resources_dir: None,
+            running: true,
+        }];
+        let out_path = dir.join("ShareCordBR-diagnostico.txt");
+        export_diagnostic_report(&dir, &settings, &installs, None, &out_path).expect("export ok");
+
+        let content = fs::read_to_string(&out_path).expect("read report");
+        assert!(content.contains("ShareCordBR Diagnostic Report"));
+        assert!(content.contains("version="));
+        assert!(content.contains("target_mode=Phoenix"));
+        assert!(content.contains("routing_mode=Full"));
+        assert!(content.contains("DiscordDevelopment.exe"));
+        assert!(!content.contains(secret_priv));
+        assert!(!content.contains(secret_psk));
+        assert!(!content.contains("PrivateKey"));
+        assert!(!content.contains("PresharedKey"));
+        assert!(
+            redact_sensitive_log_line("{\"authorization\":\"Bearer xyz\"}").contains("redacted")
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
