@@ -314,7 +314,7 @@ jobs:
             "",
             "1. Baixe **``ShareCordBR.exe``** abaixo (executável único portátil para Windows x64 — não precisa instalar nem extrair nada).",
             "2. Execute **``ShareCordBR.exe``** (o app abre sem privilégios; o Windows pede UAC apenas ao conectar o adaptador virtual Wintun).",
-            "3. Clique em **Entrar com Proton VPN (grátis)** ou arraste qualquer arquivo ``.conf`` WireGuard, escolha o Discord (``Normal``, ``Phoenix`` ou ``Ambos``), defina chamadas (``Direta BR`` ou ``Na VPN``) e clique em **Conectar**.",
+            "3. Clique em **Entrar com Proton VPN (grátis)** ou arraste qualquer arquivo ``.conf`` WireGuard, escolha o Discord (``Normal``, ``Phoenix`` ou ``Ambos``), defina **Voz e câmera** (``Na VPN`` para Go Live + câmera, ou ``Direta BR`` só para Go Live + voz BR) e clique em **Conectar**.",
             "",
             "## Verificação",
             "",

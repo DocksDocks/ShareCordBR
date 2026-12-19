@@ -187,8 +187,13 @@ pub const DISCORD_GATEWAY_HOSTS: &[&str] = &[
     "ptb.discord.com",
     "canary.discord.com",
     "gateway.discord.gg",
+    "gateway-us-east1-a.discord.gg",
+    "gateway-us-east1-b.discord.gg",
+    "gateway-us-east1-c.discord.gg",
+    "gateway-us-east1-d.discord.gg",
     "discord.gg",
     "remote-auth-gateway.discord.gg",
+    "snam.discord.media",
 ];
 
 // dl.discordapp.net removed: resolves to shared 104.18.x.x (TTL 1s) outside gateway prefixes.
@@ -909,5 +914,11 @@ mod tests {
         let filtered = exclude_peer_ip(&[block], Some(peer_ip));
         assert!(!filtered.iter().any(|p| p.contains(peer_ip)));
         assert!(filtered.iter().any(|p| p.contains(neighbor_ip)));
+    }
+
+    #[test]
+    fn gateway_hosts_include_regional_resume_gateways() {
+        assert!(DISCORD_GATEWAY_HOSTS.contains(&"gateway-us-east1-c.discord.gg"));
+        assert!(DISCORD_GATEWAY_HOSTS.contains(&"snam.discord.media"));
     }
 }

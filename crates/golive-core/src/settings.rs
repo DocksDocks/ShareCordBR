@@ -28,7 +28,34 @@ pub fn unique_temp_path(dest: &Path) -> PathBuf {
 /// Atomically replaces `dest` with `tmp` without a pre-delete gap.
 /// Retries briefly on transient Windows sharing violations (e.g. antivirus scans).
 pub fn atomic_replace_file(tmp: &Path, dest: &Path) -> io::Result<()> {
-    atomic_replace_file_with_budget(tmp, dest, Duration::from_millis(35))
+    atomic_replace_file_with_budget(tmp, dest, Duration::from_millis(250))
+}
+
+/// Reads a file while retrying briefly on transient Windows sharing/access violations.
+pub fn read_file_retry(path: &Path, max_wait: Duration) -> io::Result<Vec<u8>> {
+    let deadline = Instant::now() + max_wait;
+    let mut attempt: u64 = 0;
+    loop {
+        match fs::read(path) {
+            Ok(bytes) => return Ok(bytes),
+            Err(e) => {
+                if e.kind() == io::ErrorKind::NotFound {
+                    return Err(e);
+                }
+                let raw = e.raw_os_error();
+                let transient = matches!(e.kind(), io::ErrorKind::PermissionDenied)
+                    || matches!(raw, Some(5) | Some(32) | Some(33));
+                let now = Instant::now();
+                if !transient || now >= deadline {
+                    return Err(e);
+                }
+                attempt = attempt.saturating_add(1);
+                let sleep_ms = (5 * attempt).min(40);
+                let remaining = deadline.saturating_duration_since(now);
+                thread::sleep(Duration::from_millis(sleep_ms).min(remaining));
+            }
+        }
+    }
 }
 
 /// Atomically replaces `dest` with `tmp`, retrying transient sharing violations up to `max_wait`.
@@ -220,4 +247,34 @@ fn resolve_singbox_assets_opt_in(
         "sing-box.exe ou singbox-manifest.json nao encontrado. Execute scripts/prepare-singbox.ps1."
             .into(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_file_retry_handles_missing_and_existing_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "sharecord-settings-retry-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("missing.json");
+        let start = Instant::now();
+        let err = read_file_retry(&missing, Duration::from_millis(200)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(start.elapsed() < Duration::from_millis(150));
+
+        let existing = dir.join("ok.json");
+        fs::write(&existing, b"{\"ok\":true}").unwrap();
+        assert_eq!(
+            read_file_retry(&existing, Duration::from_millis(200)).unwrap(),
+            b"{\"ok\":true}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

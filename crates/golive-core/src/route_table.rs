@@ -39,6 +39,31 @@ pub(crate) fn compute_prefix_diff(
     to_add.extend_from_slice(&want[j..]);
 }
 
+/// Computes the effective Wintun prefixes for `sync_split`, dropping IPv6 prefixes when no
+/// physical IPv6 underlay exists, carving any `carve_fallback` addresses, and always removing
+/// exact `/32` / `/128` ties that have a physical bypass route installed.
+pub(crate) fn compute_effective_tun_prefixes(
+    tun_desired: &[IpPrefix],
+    bypass_want: &[IpPrefix],
+    carve_fallback: &[IpAddr],
+    include_v6: bool,
+) -> Vec<IpPrefix> {
+    let filtered: Vec<IpPrefix> = tun_desired
+        .iter()
+        .copied()
+        .filter(|p| include_v6 || !p.is_v6())
+        .collect();
+    let mut out = if !carve_fallback.is_empty() {
+        exclude_addrs(&filtered, carve_fallback)
+    } else {
+        filtered
+    };
+    if !bypass_want.is_empty() {
+        out.retain(|p| !p.is_single_ip() || bypass_want.binary_search(p).is_err());
+    }
+    out
+}
+
 #[cfg(windows)]
 mod win {
     use super::*;
@@ -104,15 +129,29 @@ mod win {
         }
     }
 
+    struct RouteDirtyState {
+        dirty: AtomicBool,
+        wintun_luid: u64,
+    }
+
     unsafe extern "system" fn route_change_cb(
         caller_context: *const c_void,
-        _row: *const MIB_IPFORWARD_ROW2,
+        row: *const MIB_IPFORWARD_ROW2,
         _notification_type: MIB_NOTIFICATION_TYPE,
     ) {
-        if !caller_context.is_null() {
-            let flag = unsafe { &*(caller_context as *const AtomicBool) };
-            flag.store(true, Ordering::Release);
+        if caller_context.is_null() {
+            return;
         }
+        let state = unsafe { &*(caller_context as *const RouteDirtyState) };
+        if !row.is_null() {
+            let r = unsafe { &*row };
+            if unsafe { r.InterfaceLuid.Value } == state.wintun_luid
+                || r.DestinationPrefix.PrefixLength != 0
+            {
+                return;
+            }
+        }
+        state.dirty.store(true, Ordering::Release);
     }
 
     pub struct RouteController {
@@ -131,13 +170,30 @@ mod win {
         bypass_want_buf: Vec<IpPrefix>,
         bypass_add_buf: Vec<IpPrefix>,
         bypass_remove_buf: Vec<IpPrefix>,
-        route_dirty: Arc<AtomicBool>,
+        route_dirty: Arc<RouteDirtyState>,
         notify_handle: HANDLE,
         v4_backoff_until: Option<Instant>,
         v6_backoff_until: Option<Instant>,
     }
 
     impl RouteController {
+        /// Lightweight check whether the adapter alias reports operational link UP and connected
+        /// without allocating a full `RouteController` or registering `NotifyRouteChange2`.
+        pub fn is_adapter_alias_up(alias: &str) -> bool {
+            let mut luid: NET_LUID_LH = unsafe { std::mem::zeroed() };
+            let err = with_utf16_z(alias, |ptr| unsafe {
+                ConvertInterfaceAliasToLuid(ptr, &mut luid)
+            });
+            if err != 0 {
+                return false;
+            }
+            let mut row: MIB_IF_ROW2 = unsafe { std::mem::zeroed() };
+            row.InterfaceLuid = luid;
+            let ok = unsafe { GetIfEntry2(&mut row) } == 0;
+            ok && row.OperStatus == IfOperStatusUp
+                && row.MediaConnectState == MediaConnectStateConnected
+        }
+
         pub fn try_open_adapter(alias: &str) -> Result<Option<Self>, String> {
             let mut luid: NET_LUID_LH = unsafe { std::mem::zeroed() };
             let err = with_utf16_z(alias, |ptr| unsafe {
@@ -147,17 +203,22 @@ mod win {
                 return Ok(None);
             }
 
-            // Raise Wintun metric above Ethernet/Wi-Fi (25–55) so Wintun never hijacks LAN
-            // multicast/broadcast/SMHNR DNS or wins equal-prefix ties against physical bypasses.
-            set_wintun_interface_metric(luid, AF_INET, WINTUN_METRIC);
-            set_wintun_interface_metric(luid, AF_INET6, WINTUN_METRIC);
-
             let phys_v4 = find_physical_gateway(luid, false);
             let phys_v6 = find_physical_gateway(luid, true);
+
+            // Raise Wintun metric above Ethernet/Wi-Fi (25–55) so Wintun never hijacks LAN
+            // multicast/broadcast/SMHNR DNS or wins equal-prefix ties against physical bypasses.
+            set_wintun_interface_metric(luid, AF_INET, WINTUN_METRIC, 5);
+            let v6_metric_retries = if phys_v6.is_some() { 3 } else { 0 };
+            set_wintun_interface_metric(luid, AF_INET6, WINTUN_METRIC, v6_metric_retries);
+
             let bypass_template_v4 = phys_v4.map(|g| init_bypass_template(g, false));
             let bypass_template_v6 = phys_v6.map(|g| init_bypass_template(g, true));
 
-            let route_dirty = Arc::new(AtomicBool::new(false));
+            let route_dirty = Arc::new(RouteDirtyState {
+                dirty: AtomicBool::new(false),
+                wintun_luid: unsafe { luid.Value },
+            });
             let mut notify_handle: HANDLE = core::ptr::null_mut();
             let _ = unsafe {
                 NotifyRouteChange2(
@@ -211,15 +272,17 @@ mod win {
         }
 
         pub fn refresh_physical_gateway_if_changed(&mut self) -> bool {
-            if !self.route_dirty.swap(false, Ordering::AcqRel) {
+            if !self.route_dirty.dirty.swap(false, Ordering::AcqRel) {
                 return false;
             }
             let new_v4 = find_physical_gateway(self.luid, false);
             let new_v6 = find_physical_gateway(self.luid, true);
-            if new_v4 == self.phys_v4 && new_v6 == self.phys_v6 {
+            let v4_changed = new_v4 != self.phys_v4;
+            let v6_changed = new_v6 != self.phys_v6;
+            if !v4_changed && !v6_changed {
                 return false;
             }
-            // Make-before-break migration of physical bypass routes.
+            // Make-before-break migration only for the address family that actually changed.
             let old_t4 = self.bypass_template_v4;
             let old_t6 = self.bypass_template_v6;
             let new_t4 = new_v4.map(|g| init_bypass_template(g, false));
@@ -227,6 +290,10 @@ mod win {
 
             let mut migrated = Vec::with_capacity(self.bypass_installed.len());
             for &prefix in &self.bypass_installed {
+                if (prefix.is_v6() && !v6_changed) || (!prefix.is_v6() && !v4_changed) {
+                    migrated.push(prefix);
+                    continue;
+                }
                 let target_tmpl = if prefix.is_v6() {
                     new_t6.as_ref()
                 } else {
@@ -273,12 +340,12 @@ mod win {
             let mut carve_fallback: Vec<IpAddr> = Vec::new();
             self.bypass_want_buf.clear();
             for &ip in bypass_ips {
-                let has_phys = if ip.is_ipv6() {
-                    self.bypass_template_v6.is_some()
-                } else {
-                    self.bypass_template_v4.is_some()
-                };
-                if has_phys {
+                if ip.is_ipv6() {
+                    if self.bypass_template_v6.is_some() {
+                        self.bypass_want_buf.push(IpPrefix::from_ip(ip));
+                    }
+                    // Skip IPv6 bypass carving when no physical IPv6 underlay exists.
+                } else if self.bypass_template_v4.is_some() {
                     self.bypass_want_buf.push(IpPrefix::from_ip(ip));
                 } else {
                     carve_fallback.push(ip);
@@ -294,6 +361,7 @@ mod win {
                 &mut self.bypass_add_buf,
                 &mut self.bypass_remove_buf,
             );
+            let bypass_retries = if allow_retry { 3 } else { 0 };
             let mut bypass_dirty = false;
             for &prefix in &self.bypass_add_buf {
                 let tmpl = if prefix.is_v6() {
@@ -303,7 +371,7 @@ mod win {
                 };
                 if let Some(t) = tmpl {
                     let row = row_for_prefix_single(t, prefix);
-                    if add_row_with_retry(&row, false, 0).is_ok() {
+                    if add_row_with_retry(&row, allow_retry, bypass_retries).is_ok() {
                         self.bypass_installed.push(prefix);
                         bypass_dirty = true;
                     }
@@ -313,18 +381,14 @@ mod win {
                 self.bypass_installed.sort_unstable();
             }
 
-            // 2. Sync Wintun prefixes (dropping exact /32 / /128 matches to bypasses to prevent ties).
-            let effective_tun: Vec<IpPrefix> = if !carve_fallback.is_empty() {
-                exclude_addrs(tun_desired, &carve_fallback)
-            } else if !self.bypass_want_buf.is_empty() {
-                tun_desired
-                    .iter()
-                    .copied()
-                    .filter(|p| !p.is_single_ip() || self.bypass_want_buf.binary_search(p).is_err())
-                    .collect()
-            } else {
-                tun_desired.to_vec()
-            };
+            // 2. Sync Wintun prefixes (dropping IPv6 when absent, carving fallbacks, and
+            // always dropping exact /32 / /128 matches to bypasses to prevent ties).
+            let effective_tun = compute_effective_tun_prefixes(
+                tun_desired,
+                &self.bypass_want_buf,
+                &carve_fallback,
+                self.phys_v6.is_some(),
+            );
             let tun_res = self.sync_with_options(&effective_tun, allow_retry);
 
             // 3. Delete obsolete physical-NIC bypass routes LAST.
@@ -374,7 +438,6 @@ mod win {
             let v6_backed_off = self.v6_backoff_until.is_some_and(|until| now < until);
 
             let mut installed_dirty = false;
-            let mut v4_succeeded = false;
             let mut v4_attempted = false;
             let mut first_v4_err: Option<(IpPrefix, u32)> = None;
             let mut first_v6_err: Option<(IpPrefix, u32)> = None;
@@ -387,7 +450,7 @@ mod win {
                 0
             };
 
-            // 1. IPv4 add -> remove
+            // 1. IPv4 add -> remove (preserve make-before-break when adds fail)
             let mut v4_skip_rest = v4_backed_off;
             for idx in 0..v4_add_end {
                 let prefix = self.add_buf[idx];
@@ -403,7 +466,6 @@ mod win {
                     Ok(()) => {
                         self.installed.push(prefix);
                         installed_dirty = true;
-                        v4_succeeded = true;
                     }
                     Err(code) => {
                         if code == ERROR_NOT_FOUND {
@@ -416,7 +478,7 @@ mod win {
                     }
                 }
             }
-            if v4_rem_end > 0 {
+            if v4_rem_end > 0 && first_v4_err.is_none() {
                 for idx in 0..v4_rem_end {
                     let prefix = self.remove_buf[idx];
                     let row = row_for_prefix(&self.template_v4, &self.template_v6, prefix);
@@ -427,14 +489,13 @@ mod win {
                     .retain(|p| p.is_v6() || rem_v4.binary_search(p).is_err());
             }
 
-            // 2. IPv6 add -> remove (if IPv4 already succeeded, cap IPv6 retry at 1 to eliminate
-            // the 540 ms stall on IPv6-disabled Windows hosts).
-            let v6_retries =
-                if allow_retry && (v4_succeeded || self.installed.iter().any(|p| !p.is_v6())) {
-                    1
-                } else {
-                    full_retries
-                };
+            // 2. IPv6 add -> remove: give full DAD retry budget when physical IPv6 exists
+            // so gateway /116 doesn't defer into a mid-call RST; skip retries on IPv4-only hosts.
+            let v6_retries = if allow_retry && self.phys_v6.is_some() {
+                full_retries
+            } else {
+                0
+            };
             let mut v6_skip_rest = v6_backed_off;
             for idx in v4_add_end..self.add_buf.len() {
                 let prefix = self.add_buf[idx];
@@ -445,7 +506,7 @@ mod win {
                     continue;
                 }
                 let row = row_for_prefix(&self.template_v4, &self.template_v6, prefix);
-                match add_row_with_retry(&row, allow_retry, v6_retries) {
+                match add_row_with_retry(&row, allow_retry && v6_retries > 0, v6_retries) {
                     Ok(()) => {
                         self.installed.push(prefix);
                         installed_dirty = true;
@@ -461,7 +522,7 @@ mod win {
                     }
                 }
             }
-            if v4_rem_end < self.remove_buf.len() {
+            if v4_rem_end < self.remove_buf.len() && first_v6_err.is_none() {
                 for idx in v4_rem_end..self.remove_buf.len() {
                     let prefix = self.remove_buf[idx];
                     let row = row_for_prefix(&self.template_v4, &self.template_v6, prefix);
@@ -613,19 +674,34 @@ mod win {
         }
     }
 
-    fn set_wintun_interface_metric(luid: NET_LUID_LH, family: u16, metric: u32) {
-        let mut row: MIB_IPINTERFACE_ROW = unsafe { std::mem::zeroed() };
-        unsafe { InitializeIpInterfaceEntry(&mut row) };
-        row.Family = family;
-        row.InterfaceLuid = luid;
-        if unsafe { GetIpInterfaceEntry(&mut row) } == 0 {
-            row.UseAutomaticMetric = 0;
-            row.Metric = metric;
-            if family == AF_INET {
-                // Required by Win32 SetIpInterfaceEntry for AF_INET to avoid ERROR_INVALID_PARAMETER (87).
-                row.SitePrefixLength = 0;
+    fn set_wintun_interface_metric(
+        luid: NET_LUID_LH,
+        family: u16,
+        metric: u32,
+        max_retries: usize,
+    ) {
+        let mut attempt = 0usize;
+        loop {
+            let mut row: MIB_IPINTERFACE_ROW = unsafe { std::mem::zeroed() };
+            unsafe { InitializeIpInterfaceEntry(&mut row) };
+            row.Family = family;
+            row.InterfaceLuid = luid;
+            let rc = unsafe { GetIpInterfaceEntry(&mut row) };
+            if rc == 0 {
+                row.UseAutomaticMetric = 0;
+                row.Metric = metric;
+                if family == AF_INET {
+                    // Required by Win32 SetIpInterfaceEntry for AF_INET to avoid ERROR_INVALID_PARAMETER (87).
+                    row.SitePrefixLength = 0;
+                }
+                let _ = unsafe { SetIpInterfaceEntry(&mut row) };
+                return;
             }
-            let _ = unsafe { SetIpInterfaceEntry(&mut row) };
+            if rc != ERROR_NOT_FOUND || attempt >= max_retries {
+                return;
+            }
+            attempt += 1;
+            thread::sleep(Duration::from_millis(20));
         }
     }
 
@@ -680,7 +756,21 @@ mod win {
         for r in rows {
             if r.DestinationPrefix.PrefixLength == 0 && unsafe { r.InterfaceLuid.Value } != excl_val
             {
-                let metric = r.Metric;
+                let mut if_row: MIB_IF_ROW2 = unsafe { std::mem::zeroed() };
+                if_row.InterfaceLuid = r.InterfaceLuid;
+                if unsafe { GetIfEntry2(&mut if_row) } != 0 || if_row.OperStatus != IfOperStatusUp {
+                    continue;
+                }
+                let mut ip_if: MIB_IPINTERFACE_ROW = unsafe { std::mem::zeroed() };
+                unsafe { InitializeIpInterfaceEntry(&mut ip_if) };
+                ip_if.Family = family;
+                ip_if.InterfaceLuid = r.InterfaceLuid;
+                let if_metric = if unsafe { GetIpInterfaceEntry(&mut ip_if) } == 0 {
+                    ip_if.Metric
+                } else {
+                    0
+                };
+                let metric = r.Metric.saturating_add(if_metric);
                 if found.is_none_or(|(m, _)| metric < m) {
                     found = Some((
                         metric,
@@ -760,23 +850,26 @@ mod win {
     }
 
     pub fn query_adapter_stats(alias: &str) -> Option<AdapterStats> {
-        let mut luid: NET_LUID_LH = unsafe { std::mem::zeroed() };
-        let rc = with_utf16_z(alias, |ptr| unsafe {
-            ConvertInterfaceAliasToLuid(ptr, &mut luid)
-        });
-        if rc != 0 {
-            return None;
+        for attempt in 0..3 {
+            let mut luid: NET_LUID_LH = unsafe { std::mem::zeroed() };
+            let rc = with_utf16_z(alias, |ptr| unsafe {
+                ConvertInterfaceAliasToLuid(ptr, &mut luid)
+            });
+            if rc == 0 {
+                let mut row: MIB_IF_ROW2 = unsafe { std::mem::zeroed() };
+                row.InterfaceLuid = luid;
+                if unsafe { GetIfEntry2(&mut row) } == 0 {
+                    return Some(AdapterStats {
+                        in_octets: row.InOctets,
+                        out_octets: row.OutOctets,
+                    });
+                }
+            }
+            if attempt < 2 {
+                thread::sleep(Duration::from_millis(15));
+            }
         }
-        let mut row: MIB_IF_ROW2 = unsafe { std::mem::zeroed() };
-        row.InterfaceLuid = luid;
-        if unsafe { GetIfEntry2(&mut row) } == 0 {
-            Some(AdapterStats {
-                in_octets: row.InOctets,
-                out_octets: row.OutOctets,
-            })
-        } else {
-            None
-        }
+        None
     }
 
     fn add_row_with_retry(
@@ -899,6 +992,10 @@ mod win {
     }
 
     impl RouteController {
+        pub fn is_adapter_alias_up(_alias: &str) -> bool {
+            true
+        }
+
         pub fn try_open_adapter(_alias: &str) -> Result<Option<Self>, String> {
             Ok(Some(Self {
                 installed: Vec::new(),
@@ -994,5 +1091,40 @@ mod tests {
         compute_prefix_diff(&want, &want, &mut add, &mut rem);
         assert!(add.is_empty());
         assert!(rem.is_empty());
+    }
+
+    #[test]
+    fn compute_effective_tun_prefixes_applies_v6_carve_and_bypass_filters() {
+        let gw_v4 = IpPrefix::parse("162.159.128.0/21").unwrap();
+        let gw_v6 = IpPrefix::parse("2606:4700:7::a29f:8000/116").unwrap();
+        let voice_v4: IpAddr = "162.159.128.10".parse().unwrap();
+        let single_v4 = IpPrefix::parse("104.29.130.5/32").unwrap();
+        let carve_v4: IpAddr = "104.29.130.5".parse().unwrap();
+        let bypass_v4 = IpPrefix::parse("198.51.100.1/32").unwrap();
+        let mut bypass_want = vec![bypass_v4];
+        bypass_want.sort_unstable();
+
+        let tun_desired = vec![gw_v4, gw_v6, bypass_v4, single_v4];
+
+        // With IPv6 disabled and non-empty carve_fallback, IPv6 is dropped AND single-IP bypass
+        // ties are still excluded (previously skipped by `if / else if`).
+        let eff_v4 = compute_effective_tun_prefixes(&tun_desired, &bypass_want, &[carve_v4], false);
+        assert!(!eff_v4.iter().any(|p| p.is_v6()));
+        assert!(!eff_v4.contains(&bypass_v4));
+        assert!(!eff_v4.iter().any(|p| p.contains(carve_v4)));
+        assert!(eff_v4.iter().any(|p| p.contains(voice_v4)));
+
+        // With IPv6 enabled and no carve_fallback, IPv6 stays and exact single-IP bypass is removed.
+        let eff_dual = compute_effective_tun_prefixes(&tun_desired, &bypass_want, &[], true);
+        assert!(eff_dual.contains(&gw_v6));
+        assert!(!eff_dual.contains(&bypass_v4));
+        assert!(eff_dual.contains(&single_v4));
+
+        // Duplicate single-IP in bypass_want and carve_fallback stays excluded cleanly.
+        let eff_dedup =
+            compute_effective_tun_prefixes(&tun_desired, &bypass_want, &[carve_v4], true);
+        assert!(eff_dedup.contains(&gw_v6));
+        assert!(!eff_dedup.contains(&bypass_v4));
+        assert!(!eff_dedup.contains(&single_v4));
     }
 }

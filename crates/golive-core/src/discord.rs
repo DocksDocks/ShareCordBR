@@ -256,7 +256,7 @@ pub fn discover_installations_with_running(
             }
         }
         candidates.sort_by(|a, b| compare_versions_desc(&a.0, &b.0));
-        if let Some((_, version, dir)) = candidates.into_iter().next() {
+        if let Some((_, version, dir)) = candidates.first().cloned() {
             let exe = dir.join(exe_name);
             let mut helpers = Vec::new();
             let updater = root.join("Update.exe");
@@ -266,7 +266,14 @@ pub fn discover_installations_with_running(
             let res_dir = dir.join("resources");
             let has_res_dir = res_dir.is_dir();
             let legacy = has_res_dir && has_legacy_asar_in_resources(&res_dir);
-            let running = is_exe_running(&dir, &exe, &running_keys);
+            let mut running = is_exe_running(&dir, &exe, &running_keys);
+            for (_, _, old_dir) in candidates.iter().skip(1) {
+                let old_exe = old_dir.join(exe_name);
+                if is_exe_running(old_dir, &old_exe, &running_keys) {
+                    running = true;
+                }
+                helpers.push(old_exe);
+            }
             seen_dirs.insert(normalized_path_key(&dir));
             found.push(DiscordInstallation {
                 kind,
@@ -282,10 +289,17 @@ pub fn discover_installations_with_running(
         }
         if scan_phoenix {
             phoenix_candidates.sort_by(|a, b| compare_versions_desc(&a.0, &b.0));
-            if let Some((_, version, dir)) = phoenix_candidates.into_iter().next() {
+            if let Some((_, version, dir)) = phoenix_candidates.first().cloned() {
                 let exe = dir.join("Discord.exe");
-                let (helpers, has_media_exe) = collect_phoenix_helpers(&dir);
-                let running = is_exe_running(&dir, &exe, &running_keys);
+                let (mut helpers, has_media_exe) = collect_phoenix_helpers(&dir);
+                let mut running = is_exe_running(&dir, &exe, &running_keys);
+                for (_, _, old_dir) in phoenix_candidates.iter().skip(1) {
+                    let old_exe = old_dir.join("Discord.exe");
+                    if is_exe_running(old_dir, &old_exe, &running_keys) {
+                        running = true;
+                    }
+                    helpers.push(old_exe);
+                }
                 seen_dirs.insert(normalized_path_key(&dir));
                 found.push(DiscordInstallation {
                     kind: DiscordKind::PhoenixOfficial,
@@ -462,8 +476,14 @@ pub fn collect_routing_targets(
     let include_normal = matches!(mode, TargetMode::Normal | TargetMode::Both);
     let include_phoenix = matches!(mode, TargetMode::Phoenix | TargetMode::Both);
 
-    let mut has_normal_discord_exe = false;
-    let mut has_phoenix_discord_exe = false;
+    let has_phoenix_discord_exe = installs.iter().any(|inst| {
+        inst.kind.is_phoenix()
+            && inst
+                .executable
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("Discord.exe"))
+    });
 
     for inst in installs {
         let is_phoenix = inst.kind.is_phoenix();
@@ -475,24 +495,6 @@ pub fn collect_routing_targets(
         for helper in &inst.helper_exes {
             paths.insert(helper.to_string_lossy().into_owned());
         }
-        if !is_phoenix
-            && inst
-                .executable
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.eq_ignore_ascii_case("Discord.exe"))
-        {
-            has_normal_discord_exe = true;
-        }
-        if is_phoenix
-            && inst
-                .executable
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.eq_ignore_ascii_case("Discord.exe"))
-        {
-            has_phoenix_discord_exe = true;
-        }
     }
 
     if include_normal {
@@ -503,8 +505,7 @@ pub fn collect_routing_targets(
         regexes.insert(r"(?i).*\\AppData\\Local\\Discord(PTB|Canary)?\\Update\.exe$".to_owned());
         names.insert("DiscordPTB.exe".to_owned());
         names.insert("DiscordCanary.exe".to_owned());
-        if !has_normal_discord_exe && matches!(mode, TargetMode::Normal) && !has_phoenix_discord_exe
-        {
+        if matches!(mode, TargetMode::Normal) && !has_phoenix_discord_exe {
             // Only fall back to bare Discord.exe if no Phoenix conflict was found
             names.insert("Discord.exe".to_owned());
         }
@@ -556,6 +557,8 @@ fn is_discord_process_name(name: &str, custom_exe_name: Option<&str>) -> bool {
             "discord_media.exe",
             "discordsystemhelper.exe",
             "update.exe",
+            "updater_bootstrap.exe",
+            "updater_launcher.exe",
         ],
     ) || custom_exe_name.is_some_and(|c| name.eq_ignore_ascii_case(c))
 }
@@ -809,17 +812,50 @@ pub fn enumerate_running_process_paths() -> Vec<PathBuf> {
     Vec::new()
 }
 
+fn is_versioned_discord_dir_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("app-") || lower.starts_with("phoenix-")
+}
+
 fn build_dir_prefixes(selected: &[&DiscordInstallation]) -> Vec<(String, PathBuf)> {
-    selected
-        .iter()
-        .map(|inst| {
-            let mut dir_key = normalized_path_key(&inst.install_dir);
-            if !dir_key.ends_with('\\') {
-                dir_key.push('\\');
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut push_dir = |dir: &Path, main_exe: &Path| {
+        let mut dir_key = normalized_path_key(dir);
+        if !dir_key.ends_with('\\') {
+            dir_key.push('\\');
+        }
+        if seen.insert(dir_key.clone()) {
+            out.push((dir_key, main_exe.to_path_buf()));
+        }
+    };
+    for inst in selected {
+        push_dir(&inst.install_dir, &inst.executable);
+        for helper in &inst.helper_exes {
+            if let Some(parent) = helper.parent()
+                && let Some(dir_name) = parent.file_name().and_then(|n| n.to_str())
+                && is_versioned_discord_dir_name(dir_name)
+            {
+                push_dir(parent, &inst.executable);
             }
-            (dir_key, inst.executable.clone())
-        })
-        .collect()
+        }
+    }
+    out
+}
+
+#[cfg(any(windows, test))]
+fn build_exact_helper_paths(selected: &[&DiscordInstallation]) -> Vec<(String, PathBuf)> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for inst in selected {
+        for helper in &inst.helper_exes {
+            let key = normalized_path_key(helper);
+            if seen.insert(key.clone()) {
+                out.push((key, inst.executable.clone()));
+            }
+        }
+    }
+    out
 }
 
 fn match_dir_prefix<'a>(
@@ -831,6 +867,61 @@ fn match_dir_prefix<'a>(
         .iter()
         .find(|(dir_prefix, _)| key.starts_with(dir_prefix.as_str()))
         .map(|(_, main_exe)| main_exe)
+}
+
+#[cfg(any(windows, test))]
+fn match_target_process<'a>(
+    process_path: &Path,
+    dir_prefixes: &'a [(String, PathBuf)],
+    exact_helpers: &'a [(String, PathBuf)],
+) -> Option<&'a PathBuf> {
+    if let Some(main_exe) = match_dir_prefix(process_path, dir_prefixes) {
+        return Some(main_exe);
+    }
+    let key = normalized_path_key(process_path);
+    exact_helpers
+        .iter()
+        .find(|(helper_key, _)| key == helper_key.as_str())
+        .map(|(_, main_exe)| main_exe)
+}
+
+fn resolve_relaunch_executable(exe: &Path) -> Option<PathBuf> {
+    if exe.is_file() {
+        return Some(exe.to_path_buf());
+    }
+    let fname = exe.file_name()?;
+    let parent = exe.parent()?;
+    let parent_name = parent.file_name()?.to_str()?;
+    let prefix = if parent_name.len() >= 4 && parent_name[..4].eq_ignore_ascii_case("app-") {
+        "app-"
+    } else if parent_name.len() >= 8 && parent_name[..8].eq_ignore_ascii_case("phoenix-") {
+        "phoenix-"
+    } else {
+        return None;
+    };
+    let root = parent.parent()?;
+    let mut candidates: Vec<(Vec<u32>, PathBuf)> = Vec::new();
+    for entry in fs::read_dir(root).ok()?.flatten() {
+        if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            continue;
+        }
+        let dir_name = entry.file_name();
+        let Some(name_str) = dir_name.to_str() else {
+            continue;
+        };
+        if name_str.len() < prefix.len() || !name_str[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            continue;
+        }
+        let Some(parts) = parse_version_parts(name_str) else {
+            continue;
+        };
+        let candidate = entry.path().join(fname);
+        if candidate.is_file() {
+            candidates.push((parts, candidate));
+        }
+    }
+    candidates.sort_by(|a, b| compare_versions_desc(&a.0, &b.0));
+    candidates.into_iter().next().map(|(_, p)| p)
 }
 
 pub fn stop_selected_processes(mode: TargetMode, installs: &[DiscordInstallation]) -> Vec<PathBuf> {
@@ -855,6 +946,7 @@ pub fn stop_selected_processes_with_cooldown(
     }
 
     let dir_prefixes = build_dir_prefixes(&selected);
+    let exact_helpers = build_exact_helper_paths(&selected);
     let custom_name = selected
         .iter()
         .find(|i| i.kind == DiscordKind::PhoenixCustom)
@@ -863,64 +955,107 @@ pub fn stop_selected_processes_with_cooldown(
 
     let mut to_relaunch = Vec::new();
     let mut seen_relaunch = BTreeSet::new();
-    let mut handles_to_wait = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2000);
+    let mut any_wait_incomplete = false;
     const SYNCHRONIZE: u32 = 0x0010_0000;
     const MAX_WAIT_HANDLES: usize = 64;
 
-    // Single-pass NtQuerySystemInformation(5): only call OpenProcess on matching Discord names.
-    let procs = list_processes();
-    for (pid, _, name) in procs {
-        if !is_discord_process_name(&name, custom_name) {
-            continue;
-        }
-        let query_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-        if !query_handle.is_null() {
-            let mut buf = [0u16; 1024];
-            let mut len = buf.len() as u32;
-            let ok =
-                unsafe { QueryFullProcessImageNameW(query_handle, 0, buf.as_mut_ptr(), &mut len) };
-            unsafe { CloseHandle(query_handle) };
-            if ok != 0 && len > 0 {
-                let path = PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]));
-                if let Some(main_exe) = match_dir_prefix(&path, &dir_prefixes) {
-                    let main_key = normalized_path_key(main_exe);
-                    if seen_relaunch.insert(main_key) {
-                        to_relaunch.push(main_exe.clone());
-                    }
-                    let term_handle = unsafe {
-                        OpenProcess(
-                            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE,
-                            0,
-                            pid,
-                        )
-                    };
-                    if !term_handle.is_null() {
-                        unsafe { TerminateProcess(term_handle, 0) };
-                        handles_to_wait.push(term_handle);
+    // Up to 2 passes terminating root/parent processes first so Electron cannot respawn children.
+    for pass in 0..2 {
+        let procs = list_processes();
+        let mut matched: Vec<(u32, u32, PathBuf)> = Vec::new();
+        for (pid, ppid, name) in procs {
+            if !is_discord_process_name(&name, custom_name) {
+                continue;
+            }
+            let query_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+            if !query_handle.is_null() {
+                let mut buf = [0u16; 1024];
+                let mut len = buf.len() as u32;
+                let ok = unsafe {
+                    QueryFullProcessImageNameW(query_handle, 0, buf.as_mut_ptr(), &mut len)
+                };
+                unsafe { CloseHandle(query_handle) };
+                if ok != 0 && len > 0 {
+                    let path = PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]));
+                    if let Some(main_exe) =
+                        match_target_process(&path, &dir_prefixes, &exact_helpers)
+                    {
+                        matched.push((pid, ppid, main_exe.clone()));
                     }
                 }
             }
         }
-    }
-
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2000);
-    let mut any_wait_incomplete = false;
-    for chunk in handles_to_wait.chunks(MAX_WAIT_HANDLES) {
-        let remaining_ms = deadline
-            .saturating_duration_since(std::time::Instant::now())
-            .as_millis() as u32;
-        if remaining_ms == 0 {
-            any_wait_incomplete = true;
+        if matched.is_empty() {
             break;
         }
-        let rc =
-            unsafe { WaitForMultipleObjects(chunk.len() as u32, chunk.as_ptr(), 1, remaining_ms) };
-        if rc != WAIT_OBJECT_0 {
+
+        let matched_pids: BTreeSet<u32> = matched.iter().map(|(pid, _, _)| *pid).collect();
+        matched.sort_by_key(|(_, ppid, _)| usize::from(matched_pids.contains(ppid)));
+
+        let mut handles_to_wait = Vec::with_capacity(matched.len());
+        for (pid, _, main_exe) in matched {
+            let term_handle = unsafe {
+                OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE,
+                    0,
+                    pid,
+                )
+            };
+            if !term_handle.is_null() {
+                let terminated = unsafe { TerminateProcess(term_handle, 0) } != 0;
+                if terminated {
+                    let main_key = normalized_path_key(&main_exe);
+                    if seen_relaunch.insert(main_key) {
+                        to_relaunch.push(main_exe);
+                    }
+                    handles_to_wait.push(term_handle);
+                } else {
+                    // Record for relaunch only if the process already exited during terminate.
+                    let mut exit_code = 0u32;
+                    let exited = unsafe {
+                        windows_sys::Win32::System::Threading::GetExitCodeProcess(
+                            term_handle,
+                            &mut exit_code,
+                        ) != 0
+                            && exit_code != windows_sys::Win32::Foundation::STILL_ACTIVE as u32
+                    };
+                    if exited {
+                        let main_key = normalized_path_key(&main_exe);
+                        if seen_relaunch.insert(main_key) {
+                            to_relaunch.push(main_exe);
+                        }
+                    }
+                    unsafe { CloseHandle(term_handle) };
+                }
+            }
+        }
+
+        let mut pass_incomplete = false;
+        for chunk in handles_to_wait.chunks(MAX_WAIT_HANDLES) {
+            let remaining_ms = deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .as_millis() as u32;
+            if remaining_ms == 0 {
+                pass_incomplete = true;
+                break;
+            }
+            let rc = unsafe {
+                WaitForMultipleObjects(chunk.len() as u32, chunk.as_ptr(), 1, remaining_ms)
+            };
+            if rc != WAIT_OBJECT_0 {
+                pass_incomplete = true;
+            }
+        }
+        for handle in handles_to_wait {
+            unsafe { CloseHandle(handle) };
+        }
+        if pass_incomplete {
             any_wait_incomplete = true;
         }
-    }
-    for handle in handles_to_wait {
-        unsafe { CloseHandle(handle) };
+        if pass == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
     }
 
     if !to_relaunch.is_empty() {
@@ -954,12 +1089,12 @@ pub fn relaunch_executables(exes: &[PathBuf]) {
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     const DETACHED_PROCESS: u32 = 0x0000_0008;
 
-    let mut shell_fallback: Vec<&PathBuf> = Vec::new();
-    for exe in exes {
-        if !exe.is_file() {
+    let mut shell_fallback: Vec<PathBuf> = Vec::new();
+    for raw_exe in exes {
+        let Some(exe) = resolve_relaunch_executable(raw_exe) else {
             continue;
-        }
-        let mut cmd = std::process::Command::new(exe);
+        };
+        let mut cmd = std::process::Command::new(&exe);
         if let Some(dir) = exe.parent() {
             cmd.current_dir(dir);
         }
@@ -1031,11 +1166,11 @@ pub fn relaunch_executables(exes: &[PathBuf]) {
 pub fn relaunch_executables(exes: &[PathBuf]) {
     use std::process::Stdio;
 
-    for exe in exes {
-        if !exe.is_file() {
+    for raw_exe in exes {
+        let Some(exe) = resolve_relaunch_executable(raw_exe) else {
             continue;
-        }
-        let mut cmd = std::process::Command::new(exe);
+        };
+        let mut cmd = std::process::Command::new(&exe);
         if let Some(dir) = exe.parent() {
             cmd.current_dir(dir);
         }
@@ -1242,5 +1377,99 @@ mod tests {
         assert!(stopped.is_empty());
         assert!(start.elapsed() < std::time::Duration::from_secs(5));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn staged_update_detects_older_running_version_and_matches_both_dirs() {
+        let root = make_temp_dir("staged-update");
+        let old_exe = root.join("Discord/app-1.0.9273/Discord.exe");
+        let new_exe = root.join("Discord/app-1.0.9275/Discord.exe");
+        let update_exe = root.join("Discord/Update.exe");
+        let phoenix_exe = root.join("Discord/phoenix-2.0.101321/Discord.exe");
+
+        create_file(&old_exe);
+        create_file(&root.join("Discord/app-1.0.9273/icudtl.dat"));
+        create_file(&root.join("Discord/app-1.0.9273/resources.pak"));
+        fs::create_dir_all(root.join("Discord/app-1.0.9273/locales")).unwrap();
+
+        create_file(&new_exe);
+        create_file(&root.join("Discord/app-1.0.9275/icudtl.dat"));
+        create_file(&root.join("Discord/app-1.0.9275/resources.pak"));
+        fs::create_dir_all(root.join("Discord/app-1.0.9275/locales")).unwrap();
+        create_file(&update_exe);
+        create_file(&phoenix_exe);
+
+        let installs =
+            discover_installations_with_running(&root, None, std::slice::from_ref(&old_exe));
+        let normal = installs
+            .iter()
+            .find(|i| i.kind == DiscordKind::NormalStable)
+            .expect("normal discord");
+        assert_eq!(normal.version, "1.0.9275");
+        assert!(normal.running);
+        assert!(normal.helper_exes.contains(&old_exe));
+
+        let selected = vec![normal];
+        let prefixes = build_dir_prefixes(&selected);
+        let helpers = build_exact_helper_paths(&selected);
+        assert_eq!(
+            match_target_process(&old_exe, &prefixes, &helpers),
+            Some(&new_exe)
+        );
+        assert_eq!(
+            match_target_process(&new_exe, &prefixes, &helpers),
+            Some(&new_exe)
+        );
+        assert_eq!(
+            match_target_process(&update_exe, &prefixes, &helpers),
+            Some(&new_exe)
+        );
+        assert_eq!(
+            match_target_process(&phoenix_exe, &prefixes, &helpers),
+            None
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn normal_targets_include_bare_discord_exe_only_without_phoenix_conflict() {
+        let root = make_temp_dir("normal-bare");
+        let normal_exe = root.join("Discord/app-1.0.9275/Discord.exe");
+        create_file(&normal_exe);
+        create_file(&root.join("Discord/app-1.0.9275/icudtl.dat"));
+        create_file(&root.join("Discord/app-1.0.9275/resources.pak"));
+        fs::create_dir_all(root.join("Discord/app-1.0.9275/locales")).unwrap();
+
+        let installs_no_phoenix = discover_installations_with_running(&root, None, &[]);
+        let targets_no_phoenix = collect_routing_targets(TargetMode::Normal, &installs_no_phoenix);
+        assert!(
+            targets_no_phoenix
+                .process_names
+                .iter()
+                .any(|n| n == "Discord.exe")
+        );
+
+        create_file(&root.join("Discord/phoenix-2.0.101321/Discord.exe"));
+        let installs_with_phoenix = discover_installations_with_running(&root, None, &[]);
+        let targets_with_phoenix =
+            collect_routing_targets(TargetMode::Normal, &installs_with_phoenix);
+        assert!(
+            !targets_with_phoenix
+                .process_names
+                .iter()
+                .any(|n| n == "Discord.exe")
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_relaunch_executable_falls_back_to_newest_version() {
+        let root = make_temp_dir("relaunch-fb");
+        let old_exe = root.join("Discord/app-1.0.9273/Discord.exe");
+        let new_exe = root.join("Discord/app-1.0.9275/Discord.exe");
+        create_file(&new_exe);
+        assert_eq!(resolve_relaunch_executable(&old_exe), Some(new_exe));
+        let _ = fs::remove_dir_all(&root);
     }
 }

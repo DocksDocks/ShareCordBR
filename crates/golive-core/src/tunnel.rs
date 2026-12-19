@@ -6,7 +6,10 @@ use crate::routes::{
     invalidate_dns_cache, resolve_discord_hosts_cached_for, resolve_single_host_bounded_v4_first,
     split_base_prefixes,
 };
-use crate::settings::{SingBoxAssets, atomic_replace_file, unique_temp_path};
+use crate::settings::{
+    SingBoxAssets, atomic_replace_file, atomic_replace_file_with_budget, read_file_retry,
+    unique_temp_path,
+};
 use crate::singbox::{
     ProbeInboundConfig, TUN_INTERFACE_NAME, build_singbox_config, inject_probe_inbound,
     serialize_singbox_config_bytes, serialize_wg_probe_config_bytes,
@@ -29,7 +32,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
 
-const STDERR_RING_CAP: usize = 24;
+const STDERR_RING_CAP: usize = 128;
 const STDERR_LINE_MAX_CHARS: usize = 240;
 const STDERR_READ_CAP_BYTES: usize = 4096;
 const PEER_DNS_TTL: Duration = Duration::from_secs(60);
@@ -231,13 +234,50 @@ pub fn cleanup_stale_runtime(data_dir: &Path) {
     }
 }
 
-pub fn read_daemon_status(data_dir: &Path) -> Option<DaemonStatus> {
-    let raw = fs::read(status_file_path(data_dir)).ok()?;
-    let mut status: DaemonStatus = serde_json::from_slice(&raw).ok()?;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DaemonStatusRead {
+    Ok(DaemonStatus),
+    Missing,
+    TransientError,
+}
+
+pub fn try_read_daemon_status(data_dir: &Path) -> DaemonStatusRead {
+    let path = status_file_path(data_dir);
+    let raw = match read_file_retry(&path, Duration::from_millis(180)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return DaemonStatusRead::Missing,
+        Err(_) => return DaemonStatusRead::TransientError,
+    };
+    let parsed = match serde_json::from_slice::<DaemonStatus>(&raw) {
+        Ok(status) => status,
+        Err(_) => {
+            // Brief single retry in case of a mid-write/AV hiccup returning truncated content.
+            thread::sleep(Duration::from_millis(20));
+            let retry_raw = match read_file_retry(&path, Duration::from_millis(80)) {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return DaemonStatusRead::Missing;
+                }
+                Err(_) => return DaemonStatusRead::TransientError,
+            };
+            match serde_json::from_slice::<DaemonStatus>(&retry_raw) {
+                Ok(status) => status,
+                Err(_) => return DaemonStatusRead::TransientError,
+            }
+        }
+    };
+    let mut status = parsed;
     if status.active && !is_daemon_process_alive(status.pid, &status.run_id) {
         status.active = false;
     }
-    Some(status)
+    DaemonStatusRead::Ok(status)
+}
+
+pub fn read_daemon_status(data_dir: &Path) -> Option<DaemonStatus> {
+    match try_read_daemon_status(data_dir) {
+        DaemonStatusRead::Ok(status) => Some(status),
+        DaemonStatusRead::Missing | DaemonStatusRead::TransientError => None,
+    }
 }
 
 struct StatusWriter {
@@ -273,7 +313,9 @@ impl StatusWriter {
                 return;
             }
         }
-        if atomic_replace_file(&tmp, &self.status_path).is_err() {
+        if atomic_replace_file_with_budget(&tmp, &self.status_path, Duration::from_millis(250))
+            .is_err()
+        {
             let _ = fs::remove_file(&tmp);
         }
     }
@@ -367,7 +409,7 @@ pub fn is_process_alive(_pid: u32) -> bool {
 /// UAC (`ERROR_ACCESS_DENIED`) safely by confirming the `ShareCordBR` adapter still exists so a
 /// recycled system PID after a crash never causes a false positive.
 #[cfg(windows)]
-pub fn is_daemon_process_alive(pid: u32, _run_id: &str) -> bool {
+pub fn is_daemon_process_alive(pid: u32, run_id: &str) -> bool {
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_ACCESS_DENIED, GetLastError, STILL_ACTIVE,
     };
@@ -375,6 +417,11 @@ pub fn is_daemon_process_alive(pid: u32, _run_id: &str) -> bool {
         GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
+    if !run_id.is_empty()
+        && win_ipc::is_named_event_present(&win_ipc::alive_event_name_for_run(run_id))
+    {
+        return true;
+    }
     if pid == 0 {
         return false;
     }
@@ -482,9 +529,10 @@ mod win_ipc {
     }
 
     fn build_medium_integrity_sd() -> Option<SecurityDescGuard> {
-        // Grant Medium-integrity UI full access to signal/wait on High-integrity daemon events.
+        // Grant Medium-integrity UI (including over-the-shoulder Standard Users in the session)
+        // access to signal/wait on High-integrity daemon events.
         let sddl = if let Some(sid) = current_user_sid_string() {
-            format!("D:(A;;GA;;;{sid})(A;;GA;;;BA)S:(ML;;NW;;;ME)")
+            format!("D:(A;;GA;;;{sid})(A;;GA;;;IU)(A;;GA;;;BA)S:(ML;;NW;;;ME)")
         } else {
             "D:(A;;GA;;;AU)(A;;GA;;;BA)S:(ML;;NW;;;ME)".to_owned()
         };
@@ -544,6 +592,25 @@ mod win_ipc {
             unsafe {
                 let _ = SetEvent(h);
                 CloseHandle(h);
+            }
+        }
+    }
+
+    pub fn is_named_event_present(name: &str) -> bool {
+        let name_w = wide_z(name);
+        let h = unsafe { OpenEventW(SYNCHRONIZE, 0, name_w.as_ptr()) };
+        if h.is_null() {
+            false
+        } else {
+            unsafe { CloseHandle(h) };
+            true
+        }
+    }
+
+    pub fn reset_event(h: &OwnedHandle) {
+        if !h.0.is_null() {
+            unsafe {
+                let _ = windows_sys::Win32::System::Threading::ResetEvent(h.0);
             }
         }
     }
@@ -662,6 +729,10 @@ mod win_ipc {
 
     pub fn probe_event_name_for_run(run_id: &str) -> String {
         format!(r"Local\ShareCordBR-Probe-{run_id}")
+    }
+
+    pub fn alive_event_name_for_run(run_id: &str) -> String {
+        format!(r"Local\ShareCordBR-Alive-{run_id}")
     }
 
     pub const GLOBAL_STOP_EVENT: &str = r"Local\ShareCordBR-Stop";
@@ -1180,6 +1251,10 @@ where
     let rt_dir = runtime_dir(data_dir);
     let cfg_path = runtime_run_config_path(data_dir, &run_id);
 
+    // Clear stale stop signals before spawning a fresh daemon instance.
+    let _ = fs::remove_file(stop_signal_path(data_dir));
+    let _ = fs::remove_file(stop_run_signal_path(data_dir, &run_id));
+
     // Atomic write with lazy create_dir_all.
     let tmp_cfg = unique_temp_path(&cfg_path);
     if let Err(e) = fs::write(&tmp_cfg, &*prepared.config_json) {
@@ -1250,6 +1325,16 @@ where
     if let Some(ip) = peer_ip {
         args.push("--peer-ip".to_owned());
         args.push(ip.to_string());
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let p = PathBuf::from(appdata);
+        args.push("--user-appdata".to_owned());
+        args.push(p.to_string_lossy().into_owned());
+    }
+    if let Some(localappdata) = std::env::var_os("LOCALAPPDATA") {
+        let p = PathBuf::from(localappdata);
+        args.push("--user-localappdata".to_owned());
+        args.push(p.to_string_lossy().into_owned());
     }
 
     // Create cross-integrity ready event before launching daemon so wakeup is <1 ms.
@@ -1328,8 +1413,9 @@ fn wait_for_daemon_ready(
         {
             if !run_id.is_empty() {
                 win_ipc::signal_named_event(&win_ipc::stop_event_name_for_run(run_id));
+            } else {
+                win_ipc::signal_named_event(win_ipc::GLOBAL_STOP_EVENT);
             }
-            win_ipc::signal_named_event(win_ipc::GLOBAL_STOP_EVENT);
         }
         scrub_and_remove_file(cfg_path);
         // Wait briefly so Daemon #1 exits before any retry Connect #2 can start.
@@ -1647,6 +1733,9 @@ pub fn stop_tunnel(data_dir: &Path) -> Result<(), String> {
         let _ = fs::write(&run_signal, b"stop");
     }
     #[cfg(windows)]
+    let had_alive_event = !tracked_run_id.is_empty()
+        && win_ipc::is_named_event_present(&win_ipc::alive_event_name_for_run(tracked_run_id));
+    #[cfg(windows)]
     {
         if !tracked_run_id.is_empty() {
             win_ipc::signal_named_event(&win_ipc::stop_event_name_for_run(tracked_run_id));
@@ -1657,18 +1746,33 @@ pub fn stop_tunnel(data_dir: &Path) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut delay_ms = 12u64;
     loop {
-        match read_daemon_status(data_dir) {
-            Some(s) if s.active => {
-                if Instant::now() >= deadline {
-                    return Err("O daemon do tunel nao encerrou no tempo esperado.".into());
-                }
+        let alive_event_still_up = {
+            #[cfg(windows)]
+            {
+                had_alive_event
+                    && win_ipc::is_named_event_present(&win_ipc::alive_event_name_for_run(
+                        tracked_run_id,
+                    ))
             }
-            None if tracked_pid.is_some_and(|p| is_daemon_process_alive(p, tracked_run_id)) => {
-                if Instant::now() >= deadline {
-                    return Err("O daemon do tunel nao encerrou no tempo esperado.".into());
-                }
+            #[cfg(not(windows))]
+            {
+                false
             }
-            _ => break,
+        };
+        let still_running = match read_daemon_status(data_dir) {
+            Some(s) if s.active => true,
+            None if tracked_pid.is_some_and(|p| is_daemon_process_alive(p, tracked_run_id)) => true,
+            _ => alive_event_still_up,
+        };
+        if !still_running {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = fs::remove_file(&signal);
+            if run_signal != signal {
+                let _ = fs::remove_file(&run_signal);
+            }
+            return Err("O daemon do tunel nao encerrou no tempo esperado.".into());
         }
         thread::sleep(Duration::from_millis(delay_ms));
         delay_ms = (delay_ms * 2).min(60);
@@ -1691,6 +1795,8 @@ pub struct DaemonArgs {
     pub endpoint: String,
     pub peer_ip: Option<IpAddr>,
     pub run_id: String,
+    pub user_appdata: Option<PathBuf>,
+    pub user_localappdata: Option<PathBuf>,
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
@@ -1700,19 +1806,34 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
-fn latest_stderr_line(buf: &Arc<Mutex<VecDeque<String>>>) -> Option<String> {
+fn latest_stderr_line_with_fatal(
+    buf: &Arc<Mutex<VecDeque<String>>>,
+    first_fatal: Option<&Arc<Mutex<Option<String>>>>,
+) -> Option<String> {
+    if let Some(slot) = first_fatal
+        && let Ok(g) = slot.lock()
+        && let Some(line) = g.as_ref()
+    {
+        return Some(line.clone());
+    }
     let guard = buf.lock().ok()?;
     for line in guard.iter().rev() {
         let upper = line.to_ascii_uppercase();
-        if upper.contains("FATAL") || upper.contains("ERROR") {
+        if upper.contains("PANIC") || upper.contains("FATAL") || upper.contains("ERROR") {
             return Some(line.clone());
         }
     }
     guard.back().cloned()
 }
 
+#[cfg(test)]
+fn latest_stderr_line(buf: &Arc<Mutex<VecDeque<String>>>) -> Option<String> {
+    latest_stderr_line_with_fatal(buf, None)
+}
+
 struct StderrDrain {
     lines: Arc<Mutex<VecDeque<String>>>,
+    first_fatal: Arc<Mutex<Option<String>>>,
     done: Arc<(Mutex<bool>, Condvar)>,
 }
 
@@ -1737,14 +1858,20 @@ fn spawn_stderr_drain_with_handshake(
     handshake_flag: Option<Arc<AtomicBool>>,
 ) -> StderrDrain {
     let lines = Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_RING_CAP)));
+    let first_fatal = Arc::new(Mutex::new(None));
     let done = Arc::new((Mutex::new(false), Condvar::new()));
     let Some(mut stream) = stderr else {
         if let Ok(mut g) = done.0.lock() {
             *g = true;
         }
-        return StderrDrain { lines, done };
+        return StderrDrain {
+            lines,
+            first_fatal,
+            done,
+        };
     };
     let ring = Arc::clone(&lines);
+    let fatal_slot = Arc::clone(&first_fatal);
     let done_sig = Arc::clone(&done);
     let spawned = thread::Builder::new()
         .name("singbox-stderr".into())
@@ -1758,14 +1885,19 @@ fn spawn_stderr_drain_with_handshake(
                 let lossy = String::from_utf8_lossy(raw);
                 let trimmed = lossy.trim();
                 if !trimmed.is_empty() {
+                    let lower = trimmed.to_ascii_lowercase();
                     if let Some(ref flag) = handshake_flag
-                        && trimmed
-                            .to_ascii_lowercase()
-                            .contains("received handshake response")
+                        && lower.contains("received handshake response")
                     {
                         flag.store(true, Ordering::Release);
                     }
                     let cleaned = truncate_chars(trimmed, STDERR_LINE_MAX_CHARS);
+                    if (lower.contains("panic:") || trimmed.to_ascii_uppercase().contains("FATAL"))
+                        && let Ok(mut fg) = fatal_slot.lock()
+                        && fg.is_none()
+                    {
+                        *fg = Some(cleaned.clone());
+                    }
                     if let Ok(mut guard) = ring.lock() {
                         if guard.len() >= STDERR_RING_CAP {
                             guard.pop_front();
@@ -1819,11 +1951,15 @@ fn spawn_stderr_drain_with_handshake(
     {
         *g = true;
     }
-    StderrDrain { lines, done }
+    StderrDrain {
+        lines,
+        first_fatal,
+        done,
+    }
 }
 
-fn format_singbox_failure(prefix: &str, stderr_buf: &Arc<Mutex<VecDeque<String>>>) -> String {
-    match latest_stderr_line(stderr_buf) {
+fn format_singbox_failure(prefix: &str, drain: &StderrDrain) -> String {
+    match latest_stderr_line_with_fatal(&drain.lines, Some(&drain.first_fatal)) {
         Some(detail) => format!("{prefix}: {detail}"),
         None => prefix.to_owned(),
     }
@@ -1981,7 +2117,56 @@ fn probe_http_via_proxy(
     if !is_remote_http_success(code) {
         return Err("proxy_error");
     }
-    Ok(rtt_start.elapsed().as_millis().min(u128::from(u32::MAX)) as u32)
+    let rtt_ms = rtt_start.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
+
+    // Drain remaining response headers cleanly before closing so Windows sends FIN instead of RST
+    // and sing-box inbound/http does not log WSAECONNABORTED errors.
+    let mut header_end_seen = buf[..total].windows(4).any(|w| w == b"\r\n\r\n");
+    if !header_end_seen {
+        let mut tail = [0u8; 3];
+        let mut tail_len = total.min(3);
+        tail[..tail_len].copy_from_slice(&buf[total - tail_len..total]);
+        let drain_deadline = Instant::now()
+            + Duration::from_millis(60).min(deadline.saturating_duration_since(Instant::now()));
+        let mut drained = 0usize;
+        let mut drain_buf = [0u8; 512];
+        while drained < 4096 && !header_end_seen {
+            let now = Instant::now();
+            if now >= drain_deadline {
+                break;
+            }
+            let slice = drain_deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(25));
+            let _ = stream.set_read_timeout(Some(slice));
+            match stream.read(&mut drain_buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    drained += n;
+                    let mut combined = [0u8; 515];
+                    combined[..tail_len].copy_from_slice(&tail[..tail_len]);
+                    combined[tail_len..tail_len + n].copy_from_slice(&drain_buf[..n]);
+                    let full_len = tail_len + n;
+                    if combined[..full_len].windows(4).any(|w| w == b"\r\n\r\n") {
+                        header_end_seen = true;
+                    }
+                    let new_tail_len = full_len.min(3);
+                    tail[..new_tail_len]
+                        .copy_from_slice(&combined[full_len - new_tail_len..full_len]);
+                    tail_len = new_tail_len;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    }
+    let _ = stream.shutdown(std::net::Shutdown::Both);
+    Ok(rtt_ms)
+}
+
+struct LiveProbeResult {
+    rtt_ms: Option<u32>,
+    trace: String,
 }
 
 fn probe_wg_through_live_proxy(
@@ -1989,28 +2174,34 @@ fn probe_wg_through_live_proxy(
     extra_ip: Option<IpAddr>,
     total_budget: Duration,
     should_abort: &mut dyn FnMut() -> bool,
-) -> Option<u32> {
-    let mut targets: Vec<(String, &'static str)> = vec![
-        ("1.1.1.1".to_owned(), "1.1.1.1"),
-        ("1.0.0.1".to_owned(), "1.0.0.1"),
-    ];
+) -> LiveProbeResult {
+    let mut targets: Vec<(String, &'static str)> = vec![("1.0.0.1".to_owned(), "1.0.0.1")];
     if let Some(IpAddr::V4(v4)) = extra_ip {
         let s = v4.to_string();
-        if s != "1.1.1.1" && s != "1.0.0.1" {
+        if s != "1.0.0.1" && s != "1.1.1.1" {
             targets.push((s, "discord.com"));
         }
     }
+    targets.push(("1.1.1.1".to_owned(), "1.1.1.1"));
 
     let overall_deadline = Instant::now() + total_budget;
-    let first_budget = total_budget.mul_f64(0.55).min(Duration::from_millis(3200));
+    let first_budget = total_budget.mul_f64(0.35).min(Duration::from_millis(1800));
+    let mut trace = String::new();
 
     for (idx, (ip, host)) in targets.iter().enumerate() {
         if should_abort() {
-            return None;
+            if !trace.is_empty() {
+                trace.push(',');
+            }
+            let _ = write!(&mut trace, "{ip}:aborted");
+            return LiveProbeResult {
+                rtt_ms: None,
+                trace,
+            };
         }
         let now = Instant::now();
         if now >= overall_deadline {
-            return None;
+            break;
         }
         let remaining_total = overall_deadline.saturating_duration_since(now);
         let remaining_targets = (targets.len() - idx) as u32;
@@ -2022,11 +2213,26 @@ fn probe_wg_through_live_proxy(
                 .unwrap_or(remaining_total)
         };
         let target_deadline = (now + slice).min(overall_deadline);
-        if let Ok(rtt_ms) = probe_http_via_proxy(probe, ip, host, target_deadline, should_abort) {
-            return Some(rtt_ms);
+        if !trace.is_empty() {
+            trace.push(',');
+        }
+        match probe_http_via_proxy(probe, ip, host, target_deadline, should_abort) {
+            Ok(rtt_ms) => {
+                let _ = write!(&mut trace, "{ip}:{rtt_ms}ms");
+                return LiveProbeResult {
+                    rtt_ms: Some(rtt_ms),
+                    trace,
+                };
+            }
+            Err(reason) => {
+                let _ = write!(&mut trace, "{ip}:{reason}");
+            }
         }
     }
-    None
+    LiveProbeResult {
+        rtt_ms: None,
+        trace,
+    }
 }
 
 /// Spawns a temporary no-TUN / no-admin `sing-box` instance to verify that `wg-out` completes
@@ -2091,7 +2297,7 @@ pub fn probe_wireguard_e2e(
     drop(config_bytes);
 
     let mut exited_early = false;
-    let rtt_opt = probe_wg_through_live_proxy(&probe, None, timeout, &mut || {
+    let probe_res = probe_wg_through_live_proxy(&probe, None, timeout, &mut || {
         if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
             return true;
         }
@@ -2109,12 +2315,12 @@ pub fn probe_wireguard_e2e(
     let _ = child.wait();
     stderr_drain.wait_briefly(Duration::from_millis(80));
 
-    if let Some(rtt_ms) = rtt_opt {
+    if let Some(rtt_ms) = probe_res.rtt_ms {
         WireGuardE2eOutcome::Working { rtt_ms }
     } else if exited_early {
         WireGuardE2eOutcome::Unavailable(format_singbox_failure(
             "sing-box encerrou durante o teste",
-            &stderr_drain.lines,
+            &stderr_drain,
         ))
     } else if saw_handshake.load(Ordering::Acquire) {
         WireGuardE2eOutcome::HandshakeOkNoData
@@ -2170,14 +2376,17 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
         Some(m) => m,
         None => {
             scrub_and_remove_file(&args.config_path);
-            let err = "Outra instancia do daemon do tunel ja esta em execucao.".to_owned();
-            status_doc.error = Some(err.clone());
-            status_doc.updated_unix_ms = unix_ms();
-            status_writer.write(&status_doc);
-            return Err(err);
+            // Never overwrite the live daemon's daemon-status.json when mutex acquisition fails.
+            return Err("Outra instancia do daemon do tunel ja esta em execucao.".to_owned());
         }
     };
 
+    #[cfg(windows)]
+    let alive_event = if !args.run_id.is_empty() {
+        win_ipc::create_shared_event(&win_ipc::alive_event_name_for_run(&args.run_id), true)
+    } else {
+        None
+    };
     #[cfg(windows)]
     let stop_event_run = if !args.run_id.is_empty() {
         win_ipc::create_shared_event(&win_ipc::stop_event_name_for_run(&args.run_id), true)
@@ -2186,6 +2395,11 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
     };
     #[cfg(windows)]
     let stop_event_global = win_ipc::create_shared_event(win_ipc::GLOBAL_STOP_EVENT, true);
+    #[cfg(windows)]
+    if let Some(ref ev) = stop_event_global {
+        // Reset any stale manual-reset signal left by an earlier daemon run; never reset stop_event_run.
+        win_ipc::reset_event(ev);
+    }
     #[cfg(windows)]
     let ready_event = if !args.run_id.is_empty() {
         win_ipc::create_shared_event(&win_ipc::ready_event_name_for_run(&args.run_id), true)
@@ -2264,10 +2478,10 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
 
-    // Bound Go runtime workers/GC pacing to reduce jitter & RSS without hurting throughput.
-    let gomaxprocs = thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 4));
-    cmd.env("GOGC", "200")
-        .env("GOMEMLIMIT", "96MiB")
+    // Bound Go runtime workers/GC pacing with safe headroom so userspace WireGuard never thrashes GC.
+    let gomaxprocs = thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8));
+    cmd.env("GOGC", "100")
+        .env("GOMEMLIMIT", "256MiB")
         .env("GOMAXPROCS", gomaxprocs.to_string())
         .env_remove("GODEBUG");
 
@@ -2302,18 +2516,30 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
 
     let _job = JobGuard::attach(&child);
 
-    // Overlap DualLogTailer seeding with Wintun adapter creation.
-    let app_data = std::env::var_os("APPDATA").map(PathBuf::from);
-    let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    // Overlap DualLogTailer seeding with Wintun adapter creation (preferring UI user dirs under UAC).
+    let app_data = args
+        .user_appdata
+        .clone()
+        .or_else(|| std::env::var_os("APPDATA").map(PathBuf::from));
+    let local_app_data = args
+        .user_localappdata
+        .clone()
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from));
+    let tailer_app_data = app_data.clone();
+    let tailer_local_app_data = local_app_data.clone();
     let seed_handle = thread::spawn(move || {
         let mut splitter = StreamSplitter::new();
-        let tailer = DualLogTailer::new_seeded(app_data, local_app_data, &mut splitter);
+        let tailer =
+            DualLogTailer::new_seeded(tailer_app_data, tailer_local_app_data, &mut splitter);
         (splitter, tailer)
     });
 
-    let should_stop = || -> bool {
-        if stop_run_file.exists() || stop_file.exists() {
-            return true;
+    let stop_reason = || -> Option<&'static str> {
+        if stop_run_file.exists() {
+            return Some("stop_run_file");
+        }
+        if stop_file.exists() {
+            return Some("stop_file");
         }
         #[cfg(windows)]
         {
@@ -2322,16 +2548,17 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
             if let Some(ev) = &stop_event_run
                 && unsafe { WaitForSingleObject(ev.0, 0) } == WAIT_OBJECT_0
             {
-                return true;
+                return Some("stop_event_run");
             }
             if let Some(ev) = &stop_event_global
                 && unsafe { WaitForSingleObject(ev.0, 0) } == WAIT_OBJECT_0
             {
-                return true;
+                return Some("stop_event_global");
             }
         }
-        false
+        None
     };
+    let should_stop = || stop_reason().is_some();
 
     let daemon_start = Instant::now();
     let adapter_deadline = daemon_start + Duration::from_secs(12);
@@ -2355,7 +2582,7 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
                 stderr_drain.wait_briefly(Duration::from_millis(80));
                 let err = format_singbox_failure(
                     &format!("sing-box encerrou ao iniciar ({status})"),
-                    &stderr_drain.lines,
+                    &stderr_drain,
                 );
                 status_doc.error = Some(err.clone());
                 status_doc.updated_unix_ms = unix_ms();
@@ -2386,17 +2613,19 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
             }
         }
 
-        match RouteController::try_open_adapter(TUN_INTERFACE_NAME) {
-            Ok(Some(ctrl)) if ctrl.is_adapter_up() => break ctrl,
-            Ok(_) => {}
-            Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                status_doc.error = Some(err.clone());
-                status_doc.updated_unix_ms = unix_ms();
-                status_writer.write(&status_doc);
-                signal_ready();
-                return Err(err);
+        if RouteController::is_adapter_alias_up(TUN_INTERFACE_NAME) {
+            match RouteController::try_open_adapter(TUN_INTERFACE_NAME) {
+                Ok(Some(ctrl)) => break ctrl,
+                Ok(None) => {}
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    status_doc.error = Some(err.clone());
+                    status_doc.updated_unix_ms = unix_ms();
+                    status_writer.write(&status_doc);
+                    signal_ready();
+                    return Err(err);
+                }
             }
         }
 
@@ -2406,7 +2635,7 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
             stderr_drain.wait_briefly(Duration::from_millis(80));
             let err = format_singbox_failure(
                 &format!("Adaptador '{TUN_INTERFACE_NAME}' nao ficou disponivel em 12s"),
-                &stderr_drain.lines,
+                &stderr_drain,
             );
             status_doc.error = Some(err.clone());
             status_doc.updated_unix_ms = unix_ms();
@@ -2456,25 +2685,15 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
 
     let (mut splitter, mut tailer) = seed_handle.join().unwrap_or_else(|_| {
         let mut s = StreamSplitter::new();
-        let t = DualLogTailer::new_seeded(
-            std::env::var_os("APPDATA").map(PathBuf::from),
-            std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
-            &mut s,
-        );
+        let t = DualLogTailer::new_seeded(app_data.clone(), local_app_data.clone(), &mut s);
         (s, t)
     });
 
-    // Base static bypasses: peer IP + disjoint direct-only CDN/latency IPs in SplitVoiceBr.
-    let mut base_bypass_ips: Vec<IpAddr> = Vec::with_capacity(16);
+    // Base static bypass contains only the WireGuard peer IP; CDN/updates/latency are bypassed
+    // at L7 SNI inside sing-box so shared Cloudflare gateway VIPs never lose L3 coverage.
+    let mut base_bypass_ips: Vec<IpAddr> = Vec::with_capacity(8);
     if let Some(pip) = peer_ip {
         base_bypass_ips.push(pip);
-    }
-    if args.mode == RoutingMode::SplitVoiceBr {
-        for ip in resolved_for_bypass.all_direct_only_ips() {
-            if !base_bypass_ips.contains(&ip) {
-                base_bypass_ips.push(ip);
-            }
-        }
     }
 
     let fib_start = Instant::now();
@@ -2528,7 +2747,7 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
                 stderr_drain.wait_briefly(Duration::from_millis(80));
                 let err = format_singbox_failure(
                     &format!("sing-box encerrou ao configurar rotas ({status})"),
-                    &stderr_drain.lines,
+                    &stderr_drain,
                 );
                 route_ctrl.clear();
                 status_doc.error = Some(err.clone());
@@ -2550,9 +2769,10 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
     let dataplane_start = Instant::now();
     let mut wg_e2e_ok: Option<bool> = None;
     let mut wg_e2e_rtt_ms: Option<u32> = None;
+    let mut wg_e2e_trace = String::new();
     if route_verified && let Some(ref probe) = probe_cfg {
         let mut early_exit_status = None;
-        let probed_rtt = probe_wg_through_live_proxy(
+        let probed = probe_wg_through_live_proxy(
             probe,
             Some(gateway_probe_ip),
             Duration::from_secs(6),
@@ -2567,6 +2787,7 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
                 false
             },
         );
+        wg_e2e_trace = probed.trace;
         if should_stop() {
             let _ = child.kill();
             let _ = child.wait();
@@ -2592,7 +2813,7 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
             stderr_drain.wait_briefly(Duration::from_millis(80));
             let err = format_singbox_failure(
                 &format!("sing-box encerrou durante verificacao ({status})"),
-                &stderr_drain.lines,
+                &stderr_drain,
             );
             route_ctrl.clear();
             let _ = fs::remove_file(&probe_signal);
@@ -2602,7 +2823,7 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
             signal_ready();
             return Err(err);
         }
-        let Some(rtt_ms) = probed_rtt else {
+        let Some(rtt_ms) = probed.rtt_ms else {
             let dataplane_ms = dataplane_start.elapsed().as_millis();
             let phys_gw_summary = route_ctrl.physical_gateway_summary();
             let _ = child.kill();
@@ -2629,6 +2850,7 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
                     format!("gateway_probe_ip={gateway_probe_ip}"),
                     format!("adapter_ms={adapter_ms} fib_ms={fib_ms} dataplane_ms={dataplane_ms}"),
                     format!("route_verified={route_verified} wg_e2e_ok=false"),
+                    format!("wg_e2e_trace={wg_e2e_trace}"),
                     format!("error={err}"),
                 ],
                 Some(&stderr_drain.lines),
@@ -2670,7 +2892,7 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
             stderr_drain.wait_briefly(Duration::from_millis(80));
             let err = format_singbox_failure(
                 &format!("sing-box encerrou antes de estabilizar ({status})"),
-                &stderr_drain.lines,
+                &stderr_drain,
             );
             route_ctrl.clear();
             let _ = fs::remove_file(&probe_signal);
@@ -2702,6 +2924,7 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
             wg_e2e_ok.map_or_else(|| "none".into(), |v| v.to_string()),
             wg_e2e_rtt_ms.map_or_else(|| "none".into(), |v| v.to_string())
         ),
+        format!("wg_e2e_trace={wg_e2e_trace}"),
     ];
     write_daemon_diag_log(
         &args.state_dir,
@@ -2717,11 +2940,13 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
         .collect();
 
     let mut exit_err: Option<String> = None;
+    let exit_reason: String;
     let mut last_reported_streams = 0usize;
     let mut last_full_extras: Vec<IpPrefix> = Vec::new();
     let mut desired_buf: Vec<IpPrefix> = Vec::with_capacity(base_split_routes.len() + 32);
     let mut bypass_buf: Vec<IpAddr> = Vec::with_capacity(base_bypass_ips.len() + 8);
     let mut last_rescan = Instant::now();
+    let mut dir_event_fired = false;
     let mut probe_requested = false;
 
     status_doc.active = true;
@@ -2735,22 +2960,23 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
     signal_ready();
 
     loop {
-        if should_stop() {
+        if let Some(reason) = stop_reason() {
+            exit_reason = reason.to_owned();
             break;
         }
         match child.try_wait() {
             Ok(Some(status)) => {
                 stderr_drain.wait_briefly(Duration::from_millis(80));
-                if !status.success() {
-                    exit_err = Some(format_singbox_failure(
-                        &format!("sing-box encerrou inesperadamente ({status})"),
-                        &stderr_drain.lines,
-                    ));
-                }
+                exit_reason = format!("singbox_exit_{status}");
+                exit_err = Some(format_singbox_failure(
+                    &format!("sing-box encerrou inesperadamente ({status})"),
+                    &stderr_drain,
+                ));
                 break;
             }
             Ok(None) => {}
             Err(e) => {
+                exit_reason = format!("singbox_wait_err_{e}");
                 exit_err = Some(format!("Erro monitorando sing-box: {e}"));
                 break;
             }
@@ -2766,19 +2992,23 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
                     Duration::from_secs(4),
                     &mut || should_stop() || matches!(child.try_wait(), Ok(Some(_))),
                 );
-                status_doc.wg_e2e_ok = Some(res.is_some());
-                status_doc.wg_e2e_rtt_ms = res;
+                status_doc.wg_e2e_ok = Some(res.rtt_ms.is_some());
+                status_doc.wg_e2e_rtt_ms = res.rtt_ms;
                 status_doc.updated_unix_ms = unix_ms();
                 status_writer.write(&status_doc);
             }
         }
 
-        if route_ctrl.refresh_physical_gateway_if_changed() {
+        let gw_changed = route_ctrl.refresh_physical_gateway_if_changed();
+        if gw_changed {
             invalidate_peer_dns_cache();
         }
 
         let now = Instant::now();
-        let force_scan = now.saturating_duration_since(last_rescan) >= Duration::from_secs(3);
+        let force_scan = now.saturating_duration_since(last_rescan) >= Duration::from_secs(3)
+            || (dir_event_fired
+                && now.saturating_duration_since(last_rescan) >= Duration::from_millis(1500));
+        dir_event_fired = false;
         let split_changed = tailer.poll_with_scan(&mut splitter, now, force_scan);
         if force_scan {
             last_rescan = now;
@@ -2786,7 +3016,7 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
 
         match args.mode {
             RoutingMode::SplitVoiceBr => {
-                if split_changed {
+                if split_changed || gw_changed {
                     desired_buf.clear();
                     desired_buf.extend_from_slice(&base_split_routes);
                     let dynamic = splitter.active_tun_prefixes_for_bypass();
@@ -2801,12 +3031,14 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
                     }
                     let _ = route_ctrl.sync_split(&desired_buf, &bypass_buf, false);
 
-                    let stream_count = splitter.cached_stream_count();
-                    if stream_count != last_reported_streams {
-                        last_reported_streams = stream_count;
-                        status_doc.active_stream_routes = stream_count;
-                        status_doc.updated_unix_ms = unix_ms();
-                        status_writer.write(&status_doc);
+                    if split_changed {
+                        let stream_count = splitter.cached_stream_count();
+                        if stream_count != last_reported_streams {
+                            last_reported_streams = stream_count;
+                            status_doc.active_stream_routes = stream_count;
+                            status_doc.updated_unix_ms = unix_ms();
+                            status_writer.write(&status_doc);
+                        }
                     }
                 }
             }
@@ -2890,11 +3122,14 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
             } else if idx >= dir_start && idx < handles.len() {
                 let dw_idx = idx - dir_start;
                 dir_watchers[dw_idx].mark_signaled();
-                last_rescan = Instant::now() - Duration::from_secs(10);
+                dir_event_fired = true;
             }
         }
         #[cfg(not(windows))]
-        thread::sleep(Duration::from_millis(u64::from(wait_ms)));
+        {
+            let _ = &mut dir_event_fired;
+            thread::sleep(Duration::from_millis(u64::from(wait_ms)));
+        }
     }
 
     // Capture final adapter stats before stopping sing-box & clearing routes.
@@ -2910,6 +3145,9 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
 
     let mut exit_diag = active_diag_lines;
     exit_diag.push(format!("exit_ts_ms={}", unix_ms()));
+    if !exit_reason.is_empty() {
+        exit_diag.push(format!("exit_reason={exit_reason}"));
+    }
     if let Some(st) = final_stats {
         exit_diag.push(format!(
             "final_rx_bytes={} final_tx_bytes={}",
@@ -2921,12 +3159,31 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
     }
     write_daemon_diag_log(&args.state_dir, &exit_diag, Some(&stderr_drain.lines));
 
+    // Release watchers, routes, job, and stop/probe events before publishing inactive status so
+    // an immediate reconnect cannot race against stale handles or the global stop event.
+    #[cfg(windows)]
+    drop(dir_watchers);
+    drop(route_ctrl);
+    drop(_job);
+    #[cfg(windows)]
+    {
+        drop(probe_event_run);
+        drop(stop_event_run);
+        drop(stop_event_global);
+    }
+
     status_doc.active = false;
     status_doc.active_stream_routes = 0;
     status_doc.extra_media_routes = 0;
     status_doc.error = exit_err.clone();
     status_doc.updated_unix_ms = unix_ms();
     status_writer.write(&status_doc);
+
+    #[cfg(windows)]
+    {
+        drop(alive_event);
+        drop(_daemon_mutex);
+    }
 
     match exit_err {
         Some(e) => Err(e),
@@ -3746,5 +4003,90 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn try_read_daemon_status_reports_missing_on_empty_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "sharecord-status-missing-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(try_read_daemon_status(&dir), DaemonStatusRead::Missing);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn probe_http_via_proxy_drains_headers_without_server_abort() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 512];
+            let _ = sock.read(&mut req_buf);
+            let mut resp = String::from("HTTP/1.1 301 Moved Permanently\r\n");
+            for i in 0..20 {
+                let _ = write!(&mut resp, "X-Pad-{i}: 0123456789abcdef0123456789\r\n");
+            }
+            resp.push_str("\r\n");
+            sock.write_all(resp.as_bytes()).expect("server write_all");
+            sock.flush().expect("server flush");
+            let mut eof = [0u8; 16];
+            let _ = sock.set_read_timeout(Some(Duration::from_millis(500)));
+            let n = sock.read(&mut eof).expect("graceful close without RST");
+            assert_eq!(n, 0);
+        });
+
+        let probe = ProbeInboundConfig {
+            port,
+            username: Zeroizing::new("user".into()),
+            password: Zeroizing::new("pass".into()),
+        };
+        let rtt = probe_http_via_proxy(
+            &probe,
+            "1.0.0.1",
+            "1.0.0.1",
+            Instant::now() + Duration::from_secs(2),
+            &mut || false,
+        )
+        .expect("probe ok");
+        assert!(rtt < 2000);
+        server.join().expect("server thread ok");
+    }
+
+    #[test]
+    fn stderr_drain_preserves_panic_header_across_long_stack_trace() {
+        let mut child = if cfg!(windows) {
+            let mut cmd = Command::new("cmd");
+            cmd.args([
+                "/C",
+                "echo panic: runtime nil pointer 1>&2 & for /L %i in (1,1,140) do @echo goroutine %i frame 1>&2",
+            ]);
+            cmd.stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap()
+        } else {
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                "echo 'panic: runtime nil pointer' >&2; i=1; while [ $i -le 140 ]; do echo \"goroutine $i frame\" >&2; i=$((i+1)); done",
+            ]);
+            cmd.stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+        let drain = spawn_stderr_drain(child.stderr.take());
+        let _ = child.wait();
+        drain.wait_briefly(Duration::from_secs(2));
+        let msg = format_singbox_failure("sing-box encerrou", &drain);
+        assert!(
+            msg.contains("panic: runtime nil pointer"),
+            "expected panic header preserved, got: {msg}"
+        );
     }
 }

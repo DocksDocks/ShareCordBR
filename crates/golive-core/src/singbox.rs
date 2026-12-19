@@ -740,21 +740,21 @@ fn build_config_struct<'a>(
             port: 443,
             action: "sniff",
             sniffer: SNIFF_TLS,
-            timeout: "50ms",
+            timeout: "300ms",
         });
         rules.push(RouteRuleSer::SniffPort {
             network: "tcp",
             port: 80,
             action: "sniff",
             sniffer: SNIFF_HTTP,
-            timeout: "50ms",
+            timeout: "300ms",
         });
         rules.push(RouteRuleSer::SniffPort {
             network: "udp",
             port: 443,
             action: "sniff",
             sniffer: SNIFF_QUIC,
-            timeout: "50ms",
+            timeout: "300ms",
         });
 
         // Rule 8: Discord CDN / updates / latency direct bypass.
@@ -800,7 +800,7 @@ fn build_config_struct<'a>(
             strict_route: false,
             dns_mode: "disabled",
             stack: "mixed",
-            udp_timeout: "2m",
+            udp_timeout: "5m",
             udp_nat_max: 2048,
             udp_mapping: "endpoint_independent",
             udp_filtering: "endpoint_independent",
@@ -812,7 +812,7 @@ fn build_config_struct<'a>(
             system: false,
             mtu,
             workers: 2,
-            udp_timeout: "2m",
+            udp_timeout: "5m",
             udp_nat_max: 2048,
             address: &wg.interface.addresses,
             private_key: &wg.interface.private_key,

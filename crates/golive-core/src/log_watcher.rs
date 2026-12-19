@@ -2,7 +2,7 @@ use crate::routes::{IpPrefix, MEDIA_PREFIXES, exclude_addrs, is_public_routable}
 use memchr::{memchr, memmem};
 use serde::Deserialize;
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::net::{IpAddr, SocketAddr};
@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime};
 
 const STREAM_PENDING_TIMEOUT: Duration = Duration::from_secs(6);
-const BACKFILL_MAX_BYTES: u64 = 256 * 1024;
+const BACKFILL_MAX_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_LINE_BYTES: usize = 64 * 1024;
 const READ_BUF_BYTES: usize = 16 * 1024;
 const STALE_PROC_MTIME_LIMIT: Duration = Duration::from_secs(10 * 60);
@@ -90,7 +90,7 @@ struct PhoenixFields<'a> {
 pub struct StreamSplitter {
     pending_since: Option<Instant>,
     pending_timeout: Duration,
-    pending_electron_id: Option<String>,
+    pending_electron_ids: VecDeque<String>,
     last_electron_voice_id: Option<String>,
     electron_streams: HashMap<String, IpAddr>,
     electron_voice: HashMap<String, IpAddr>,
@@ -259,6 +259,9 @@ impl StreamSplitter {
             if memmem::find(trimmed, b"RTCConnection(").is_none()
                 && memmem::find(trimmed, b"[Connection(").is_none()
                 && memmem::find(trimmed, b"startStreamWithSource").is_none()
+                && memmem::find(trimmed, b"splashScreenPreload: signalReady").is_none()
+                && memmem::find(trimmed, b"Dispatching CONNECTION_OPEN").is_none()
+                && memmem::find(trimmed, b"Dispatching LOGOUT").is_none()
             {
                 return false;
             }
@@ -302,7 +305,7 @@ impl StreamSplitter {
             self.prefixes_dirty = true;
         }
         self.pending_timeout = STREAM_PENDING_TIMEOUT;
-        self.pending_electron_id = None;
+        self.pending_electron_ids.clear();
     }
 
     pub fn active_stream_count(&self) -> usize {
@@ -359,7 +362,66 @@ impl StreamSplitter {
         out
     }
 
+    fn destroy_electron_connection(&mut self, id: &str, kind: ConnKind) -> bool {
+        match kind {
+            ConnKind::Stream => {
+                let removed = self.electron_streams.remove(id).is_some();
+                let removed_q = if !removed {
+                    self.electron_streams.remove("?").is_some()
+                } else {
+                    false
+                };
+                let was_pending = self.pending_since.is_some();
+                self.pending_electron_ids.retain(|pending| pending != id);
+                if self.pending_electron_ids.is_empty() {
+                    self.clear_pending();
+                }
+                if removed || removed_q {
+                    self.prefixes_dirty = true;
+                    self.stream_count_dirty = true;
+                    self.media_dirty = true;
+                }
+                removed || removed_q || was_pending
+            }
+            ConnKind::Voice => {
+                let removed = self.electron_voice.remove(id).is_some();
+                let removed_q = if !removed {
+                    self.electron_voice.remove("?").is_some()
+                } else {
+                    false
+                };
+                if removed || removed_q {
+                    self.media_dirty = true;
+                    if self.pending_since.is_some() {
+                        self.prefixes_dirty = true;
+                    }
+                }
+                removed || removed_q
+            }
+        }
+    }
+
     fn handle_electron_line(&mut self, line: &str, now: Instant, allow_pending_arm: bool) -> bool {
+        if line.contains("splashScreenPreload: signalReady")
+            || line.contains("[Flux] Dispatching CONNECTION_OPEN")
+            || line.contains("[Flux] Dispatching LOGOUT")
+        {
+            let had_streams = !self.electron_streams.is_empty();
+            let had_voice = !self.electron_voice.is_empty();
+            let had_pending = self.pending_since.is_some() || !self.pending_electron_ids.is_empty();
+            self.electron_streams.clear();
+            self.electron_voice.clear();
+            self.last_electron_voice_id = None;
+            self.clear_pending();
+            if had_streams || had_voice || had_pending {
+                self.prefixes_dirty = true;
+                self.stream_count_dirty = true;
+                self.media_dirty = true;
+                return true;
+            }
+            return false;
+        }
+
         if line.contains("[startStreamWithSource] Starting stream") {
             let was_pending = self.pending_since.is_some();
             self.arm_pending(now, None, allow_pending_arm);
@@ -373,8 +435,8 @@ impl StreamSplitter {
                 match kind {
                     ConnKind::Stream => {
                         let id = self
-                            .pending_electron_id
-                            .take()
+                            .pending_electron_ids
+                            .pop_front()
                             .unwrap_or_else(|| "?".to_owned());
                         let prev = self.electron_streams.insert(id, ip);
                         if prev != Some(ip) {
@@ -382,7 +444,9 @@ impl StreamSplitter {
                             self.stream_count_dirty = true;
                             self.media_dirty = true;
                         }
-                        self.clear_pending();
+                        if self.pending_electron_ids.is_empty() {
+                            self.clear_pending();
+                        }
                         return true;
                     }
                     ConnKind::Voice => {
@@ -417,8 +481,8 @@ impl StreamSplitter {
                     ConnKind::Stream => {
                         let was_pending = self.pending_since.is_some();
                         self.arm_pending(now, None, allow_pending_arm);
-                        if self.pending_electron_id.as_deref() != Some(id) {
-                            self.pending_electron_id = Some(id.to_owned());
+                        if !self.pending_electron_ids.iter().any(|p| p == id) {
+                            self.pending_electron_ids.push_back(id.to_owned());
                         }
                         return !was_pending && self.pending_since.is_some();
                     }
@@ -448,7 +512,10 @@ impl StreamSplitter {
                                 true
                             };
                             let was_pending = self.pending_since.is_some();
-                            self.clear_pending();
+                            self.pending_electron_ids.retain(|pending| pending != id);
+                            if self.pending_electron_ids.is_empty() {
+                                self.clear_pending();
+                            }
                             if changed || removed_q {
                                 self.prefixes_dirty = true;
                                 self.stream_count_dirty = true;
@@ -479,44 +546,9 @@ impl StreamSplitter {
                         }
                     }
                 }
-            } else if rest.starts_with("Destroy RTCConnection") {
-                match kind {
-                    ConnKind::Stream => {
-                        let removed = self.electron_streams.remove(id).is_some();
-                        let removed_q = if self.electron_streams.is_empty() {
-                            self.electron_streams.remove("?").is_some()
-                        } else {
-                            false
-                        };
-                        let was_pending = self.pending_since.is_some();
-                        if self.pending_electron_id.as_deref() == Some(id)
-                            || self.pending_electron_id.is_none()
-                        {
-                            self.clear_pending();
-                        }
-                        if removed || removed_q {
-                            self.prefixes_dirty = true;
-                            self.stream_count_dirty = true;
-                            self.media_dirty = true;
-                        }
-                        return removed || removed_q || was_pending;
-                    }
-                    ConnKind::Voice => {
-                        let removed = self.electron_voice.remove(id).is_some();
-                        let removed_q = if self.electron_voice.is_empty() {
-                            self.electron_voice.remove("?").is_some()
-                        } else {
-                            false
-                        };
-                        if removed || removed_q {
-                            self.media_dirty = true;
-                            if self.pending_since.is_some() {
-                                self.prefixes_dirty = true;
-                            }
-                        }
-                        return removed || removed_q;
-                    }
-                }
+            } else if rest.starts_with("Destroy RTCConnection") || rest.contains("=> DISCONNECTED")
+            {
+                return self.destroy_electron_connection(id, kind);
             }
         }
         false
@@ -1637,5 +1669,99 @@ mod tests {
         assert!(tailer.poll(&mut s, Instant::now()));
         assert!(s.is_pending());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn electron_destroy_removes_unknown_key_and_handles_disconnected_state() {
+        let mut s = StreamSplitter::new();
+        let t0 = Instant::now();
+
+        // Stream & voice inserted under "?" when no pending ID was armed.
+        assert!(s.feed_line(
+            "[2026-12-19 16:07:07.000] [info] [Connection(stream)] Creating connection to 104.29.137.38:19318 with audio ssrc: 1",
+            t0
+        ));
+        s.feed_line(
+            "[2026-12-19 16:07:07.100] [info] [Connection(default)] Creating connection to 104.29.130.10:19300 with audio ssrc: 2",
+            t0
+        );
+        assert_eq!(s.active_stream_count(), 1);
+        assert!(s.has_active_voice());
+
+        assert!(s.feed_line(
+            "[2026-12-19 16:08:00.000] [info] [RTCConnection(9, stream)] Destroy RTCConnection",
+            t0
+        ));
+        assert_eq!(s.active_stream_count(), 0);
+        assert!(s.active_prefixes(t0).is_empty());
+
+        s.feed_line(
+            "[2026-12-19 16:08:05.000] [info] [RTCConnection(8, default)] RTC_DISCONNECTED => DISCONNECTED",
+            t0
+        );
+        assert!(!s.has_active_voice());
+    }
+
+    #[test]
+    fn electron_session_reset_and_fifo_pending_ids() {
+        let mut s = StreamSplitter::new();
+        let t0 = Instant::now();
+
+        assert!(s.feed_line(
+            "[2026-12-19 16:07:00.000] [info] [RTCConnection(10, stream)] Connecting to RTC server wss://c-atl10.discord.media:2087/",
+            t0
+        ));
+        s.feed_line(
+            "[2026-12-19 16:07:00.100] [info] [RTCConnection(11, stream)] Connecting to RTC server wss://c-atl11.discord.media:2087/",
+            t0
+        );
+        // First Creating connection binds to id=10, second to id=11.
+        s.feed_line(
+            "[2026-12-19 16:07:00.200] [info] [Connection(stream)] Creating connection to 104.29.137.38:19318 with audio ssrc: 1",
+            t0
+        );
+        assert!(s.is_pending(), "id=11 should keep pending active");
+        s.feed_line(
+            "[2026-12-19 16:07:00.300] [info] [Connection(stream)] Creating connection to 104.29.137.39:19318 with audio ssrc: 2",
+            t0
+        );
+        assert!(!s.is_pending());
+        assert_eq!(s.active_stream_count(), 2);
+
+        // Destroying only id=10 keeps id=11 active.
+        assert!(s.feed_line(
+            "[2026-12-19 16:07:10.000] [info] [RTCConnection(10, stream)] Destroy RTCConnection",
+            t0
+        ));
+        assert_eq!(
+            s.active_prefixes(t0),
+            vec![IpPrefix::parse("104.29.137.39/32").unwrap()]
+        );
+
+        // Session boundary resets clear stale voice/stream state.
+        assert!(s.feed_line(
+            "[2026-12-19 16:07:11.000] [info] [RTCConnection(11, stream)] Destroy RTCConnection",
+            t0
+        ));
+        for marker in [
+            "[2026-12-19 16:08:00.000] [info] [Flux] Dispatching CONNECTION_OPEN",
+            "[2026-12-19 16:09:00.000] [info] splashScreenPreload: signalReady",
+            "[2026-12-19 16:10:00.000] [info] [Flux] Dispatching LOGOUT",
+        ] {
+            s.feed_line(
+                "[2026-12-19 16:07:59.000] [info] [RTCConnection(12, stream)] RTC connected to media server: 104.29.137.40:19318",
+                t0,
+            );
+            s.feed_line(
+                "[2026-12-19 16:07:59.100] [info] [RTCConnection(13, default)] RTC connected to media server: 104.29.130.11:19300",
+                t0,
+            );
+            assert_eq!(s.active_stream_count(), 1);
+            assert!(s.has_active_voice());
+            assert!(s.feed_line(marker, t0));
+            assert_eq!(s.active_stream_count(), 0);
+            assert!(!s.has_active_voice());
+            assert!(s.active_prefixes(t0).is_empty());
+        }
     }
 }

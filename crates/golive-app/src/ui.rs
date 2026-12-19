@@ -17,9 +17,9 @@ use golive_core::settings::{
 };
 use golive_core::singbox::verify_singbox_binary;
 use golive_core::tunnel::{
-    DaemonStatus, build_and_validate_config, diagnose_tunnel, export_diagnostic_report,
-    probe_direct_tcp_rtt, probe_endpoint_rtt_ms, read_daemon_status,
-    start_tunnel_elevated_with_hooks, stop_tunnel,
+    DaemonStatus, DaemonStatusRead, build_and_validate_config, diagnose_tunnel,
+    export_diagnostic_report, probe_direct_tcp_rtt, probe_endpoint_rtt_ms, read_daemon_status,
+    start_tunnel_elevated_with_hooks, stop_tunnel, try_read_daemon_status,
 };
 use golive_core::update::{
     AppUpdateInfo, UpdateApplyError, check_for_app_update, check_latest_update_force,
@@ -527,6 +527,10 @@ impl AppState {
         self.daemon_status.as_ref().is_some_and(|d| d.active)
     }
 
+    pub fn is_applying_update(&self) -> bool {
+        matches!(self.update_phase, UpdatePhase::Applying)
+    }
+
     pub fn is_watching_downloads(&self) -> bool {
         self.watch_downloads_since.load(Ordering::Acquire) > 0
     }
@@ -764,7 +768,7 @@ pub fn refresh_local_state_async(s: &mut AppState, notice_msg: Option<&'static s
         } else {
             Vec::new()
         };
-        let daemon_status = read_daemon_status(&dir);
+        let daemon_status_read = try_read_daemon_status(&dir);
         let has_saved = proton_session_path(&dir).is_file();
         let wg_summary = active_profile.as_ref().and_then(|path| {
             load_profile_file(path).ok().map(|cfg| {
@@ -802,7 +806,13 @@ pub fn refresh_local_state_async(s: &mut AppState, notice_msg: Option<&'static s
             }
             s.installs = installs;
             s.download_confs = download_confs;
-            s.daemon_status = daemon_status;
+            if !s.busy {
+                match daemon_status_read {
+                    DaemonStatusRead::Ok(st) => s.daemon_status = Some(st),
+                    DaemonStatusRead::Missing => s.daemon_status = None,
+                    DaemonStatusRead::TransientError => {}
+                }
+            }
             s.has_saved_proton_session = has_saved;
             if !has_saved {
                 s.saved_proton_account = None;
@@ -1402,7 +1412,12 @@ fn render_hero_card(s: &AppState, p: Palette, active: bool) -> El {
             stage,
         )
     } else if active {
-        let sub = match s.settings.routing_mode {
+        let active_mode = s
+            .daemon_status
+            .as_ref()
+            .and_then(|d| RoutingMode::from_cli(&d.mode))
+            .unwrap_or(s.settings.routing_mode);
+        let sub = match active_mode {
             RoutingMode::Full => Cow::Borrowed("Go Live, câmera e voz do Discord pela VPN"),
             RoutingMode::SplitVoiceBr => {
                 let streams = s
@@ -1410,7 +1425,7 @@ fn render_hero_card(s: &AppState, p: Palette, active: bool) -> El {
                     .as_ref()
                     .map_or(0, |d| d.active_stream_routes);
                 match streams {
-                    0 => Cow::Borrowed("Go Live pela VPN • Voz direta no Brasil"),
+                    0 => Cow::Borrowed("Go Live pela VPN • Voz BR (use Na VPN para câmera)"),
                     1 => Cow::Borrowed("Go Live pela VPN (1 stream ativa) • Voz no Brasil"),
                     n => Cow::Owned(format!(
                         "Go Live pela VPN ({n} streams ativas) • Voz no Brasil"
@@ -1929,8 +1944,8 @@ fn render_settings_card(s: &AppState, p: Palette, dark: bool, scale: f32) -> El 
             card = card.child(hairline("div-vpn-voice", p));
 
             let voice_desc = match s.settings.routing_mode {
-                RoutingMode::Full => "Tudo pela VPN",
-                RoutingMode::SplitVoiceBr => "Menor ping direto no Brasil",
+                RoutingMode::Full => "Go Live, câmera e voz pela VPN",
+                RoutingMode::SplitVoiceBr => "Só Go Live na VPN • Voz BR (sem câmera)",
             };
 
             let voice_row = row()
@@ -1945,7 +1960,7 @@ fn render_settings_card(s: &AppState, p: Palette, dark: bool, scale: f32) -> El 
                         .key("row-voice-copy")
                         .grow(1.0)
                         .gap(2.0)
-                        .child(text_static("Chamadas de voz").font(T_ROW).color(p.text))
+                        .child(text_static("Voz e câmera").font(T_ROW).color(p.text))
                         .child(
                             text_static(voice_desc)
                                 .font(T_CAPTION)
@@ -2001,6 +2016,12 @@ fn target_segmented(p: Palette, current: TargetMode, enabled: bool) -> El {
                     if s.settings.target_mode != m {
                         s.settings.target_mode = m;
                         s.persist_settings();
+                        if s.is_tunnel_active() {
+                            s.status_is_error = false;
+                            s.show_notice = true;
+                            s.status_message =
+                                "Desconecte e conecte novamente para aplicar a alteração.".into();
+                        }
                     }
                 });
         }
@@ -2069,6 +2090,12 @@ fn routing_segmented(p: Palette, current: RoutingMode, enabled: bool) -> El {
                     if s.settings.routing_mode != m {
                         s.settings.routing_mode = m;
                         s.persist_settings();
+                        if s.is_tunnel_active() {
+                            s.status_is_error = false;
+                            s.show_notice = true;
+                            s.status_message =
+                                "Desconecte e conecte novamente para aplicar a alteração.".into();
+                        }
                     }
                 });
         }
@@ -2621,6 +2648,12 @@ fn check_updates_manual_async(s: &mut AppState) {
 }
 
 fn start_self_update_async(s: &mut AppState) {
+    if s.busy {
+        s.status_is_error = false;
+        s.show_notice = true;
+        s.status_message = "Aguarde a operação do túnel terminar antes de atualizar.".into();
+        return;
+    }
     if matches!(
         s.update_phase,
         UpdatePhase::Checking
@@ -2795,6 +2828,10 @@ fn start_self_update_async(s: &mut AppState) {
             }
         });
 
+        if cancel.load(Ordering::Acquire) {
+            let _ = fs::remove_file(&staged_tmp);
+            return;
+        }
         if read_daemon_status(&data_dir).is_some_and(|d| d.active)
             && let Err(err) = stop_tunnel(&data_dir)
         {
@@ -3969,7 +4006,13 @@ fn import_selected_conf(s: &mut AppState, src: PathBuf) {
             refresh_peer_rtt_async(s);
             s.status_is_error = false;
             s.show_notice = true;
-            s.status_message = format!("Perfil carregado: {fname}");
+            s.status_message = if s.is_tunnel_active() {
+                format!(
+                    "Perfil carregado: {fname}. Desconecte e conecte novamente para aplicar a alteração."
+                )
+            } else {
+                format!("Perfil carregado: {fname}")
+            };
         }
         Err(e) => {
             s.status_is_error = true;
@@ -4348,7 +4391,7 @@ fn logout_saved_proton_async(s: &mut AppState) {
 }
 
 pub fn toggle_tunnel_async(s: &mut AppState) {
-    if s.busy {
+    if s.busy || s.is_applying_update() {
         return;
     }
     let currently_active = s.is_tunnel_active();
@@ -4405,21 +4448,25 @@ pub fn toggle_tunnel_async(s: &mut AppState) {
                         });
                         relaunch_executables(&stopped_exes);
                     }
-                    let daemon_status = read_daemon_status(&data_dir);
-                    (res, daemon_status)
+                    let daemon_status_read = try_read_daemon_status(&data_dir);
+                    (res, daemon_status_read)
                 }));
-                let (res, daemon_status) = match outcome {
+                let (res, daemon_status_read) = match outcome {
                     Ok(pair) => pair,
                     Err(_) => (
                         Err("Erro interno inesperado ao desconectar o túnel.".into()),
-                        read_daemon_status(&data_dir),
+                        try_read_daemon_status(&data_dir),
                     ),
                 };
                 handle.update(move |s: &mut AppState, _| {
                     s.busy = false;
                     s.busy_disconnecting = false;
                     s.busy_stage.clear();
-                    s.daemon_status = daemon_status;
+                    match daemon_status_read {
+                        DaemonStatusRead::Ok(st) => s.daemon_status = Some(st),
+                        DaemonStatusRead::Missing => s.daemon_status = None,
+                        DaemonStatusRead::TransientError => {}
+                    }
                     s.recompute_hero_location();
                     match res {
                         Ok(()) => {
@@ -4590,13 +4637,23 @@ pub fn toggle_tunnel_async(s: &mut AppState) {
                         Vec::new(),
                     ),
                 };
-                let daemon_status = read_daemon_status(&data_dir);
+                let daemon_status_read = try_read_daemon_status(&data_dir);
 
                 handle.update(move |s: &mut AppState, _| {
                     s.busy = false;
                     s.busy_disconnecting = false;
                     s.busy_stage.clear();
-                    s.daemon_status = daemon_status;
+                    let status_after = match daemon_status_read {
+                        DaemonStatusRead::Ok(st) => {
+                            s.daemon_status = Some(st.clone());
+                            Some(Ok(st))
+                        }
+                        DaemonStatusRead::Missing => {
+                            s.daemon_status = None;
+                            Some(Err(()))
+                        }
+                        DaemonStatusRead::TransientError => None,
+                    };
                     if !live_installs.is_empty() {
                         s.installs = live_installs;
                         s.recompute_cached_labels();
@@ -4604,16 +4661,32 @@ pub fn toggle_tunnel_async(s: &mut AppState) {
                         s.recompute_hero_location();
                     }
                     match result {
-                        Ok(()) => {
-                            s.status_is_error = false;
-                            s.show_notice = false;
-                            if let Some(sum) = s.wg_summary.as_ref()
-                                && (s.peer_rtt_endpoint != sum.endpoint_display
-                                    || s.peer_rtt_ms.is_none())
-                            {
-                                refresh_peer_rtt_async(s);
+                        Ok(()) => match status_after {
+                            Some(Ok(st)) if !st.active => {
+                                s.status_is_error = true;
+                                s.show_notice = true;
+                                s.status_message = st.error.unwrap_or_else(|| {
+                                    "O túnel encerrou logo após conectar.".into()
+                                });
                             }
-                        }
+                            Some(Err(())) => {
+                                s.status_is_error = true;
+                                s.show_notice = true;
+                                s.status_message =
+                                    "O arquivo de status do túnel não foi encontrado após conectar."
+                                        .into();
+                            }
+                            _ => {
+                                s.status_is_error = false;
+                                s.show_notice = false;
+                                if let Some(sum) = s.wg_summary.as_ref()
+                                    && (s.peer_rtt_endpoint != sum.endpoint_display
+                                        || s.peer_rtt_ms.is_none())
+                                {
+                                    refresh_peer_rtt_async(s);
+                                }
+                            }
+                        },
                         Err(e) => {
                             s.status_is_error = true;
                             s.show_notice = true;

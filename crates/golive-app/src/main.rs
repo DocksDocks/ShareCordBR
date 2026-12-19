@@ -12,9 +12,10 @@ use golive_core::proton::proton_session_path;
 use golive_core::routes::{RoutingMode, resolve_discord_hosts_cached};
 use golive_core::settings::{AppSettings, data_dir, load_settings, resolve_singbox_assets_in};
 use golive_core::tunnel::{
-    DaemonArgs, DaemonStatus, build_and_validate_config, cleanup_stale_runtime_unchecked,
-    is_daemon_process_alive, read_daemon_status, run_tunnel_daemon, signal_tunnel_stop_fast,
-    status_file_path, stop_tunnel,
+    DaemonArgs, DaemonStatus, DaemonStatusRead, build_and_validate_config,
+    cleanup_stale_runtime_unchecked, is_daemon_process_alive, read_daemon_status,
+    run_tunnel_daemon, signal_tunnel_stop_fast, status_file_path, stop_tunnel,
+    try_read_daemon_status,
 };
 use golive_core::wireguard::{
     discover_confs_in_limited, find_newest_valid_conf_in, load_profile_file,
@@ -111,6 +112,8 @@ fn run_cli_fast_paths(args: &[String]) -> Option<i32> {
         let endpoint = parse_flag_value(args, "--endpoint").unwrap_or_default();
         let peer_ip = parse_flag_value(args, "--peer-ip").and_then(|s| s.parse().ok());
         let run_id = parse_flag_value(args, "--run-id").unwrap_or_default();
+        let user_appdata = parse_flag_value(args, "--user-appdata").map(PathBuf::from);
+        let user_localappdata = parse_flag_value(args, "--user-localappdata").map(PathBuf::from);
 
         return Some(
             match run_tunnel_daemon(DaemonArgs {
@@ -122,6 +125,8 @@ fn run_cli_fast_paths(args: &[String]) -> Option<i32> {
                 endpoint,
                 peer_ip,
                 run_id,
+                user_appdata,
+                user_localappdata,
             }) {
                 Ok(()) => 0,
                 Err(err) => {
@@ -259,7 +264,10 @@ fn run_cli_fast_paths(args: &[String]) -> Option<i32> {
 }
 
 fn on_close_request(s: &mut AppState, tx: &mut Tx) -> CloseResponse {
-    if s.settings.minimize_to_tray && s.is_tunnel_active() {
+    if s.is_applying_update() {
+        return CloseResponse::Defer;
+    }
+    if s.settings.minimize_to_tray && (s.is_tunnel_active() || (s.busy && !s.busy_disconnecting)) {
         CloseResponse::Close
     } else {
         tx.quit();
@@ -280,7 +288,9 @@ fn on_quit(s: &mut AppState, _tx: &mut Tx) {
     if !s.headless {
         if s.busy && !s.busy_disconnecting {
             signal_tunnel_stop_fast(&s.data_dir);
-        } else if s.is_tunnel_active() && !s.busy_disconnecting {
+        } else if !s.busy_disconnecting
+            && (s.is_tunnel_active() || read_daemon_status(&s.data_dir).is_some_and(|d| d.active))
+        {
             let _ = stop_tunnel(&s.data_dir);
         }
     }
@@ -294,6 +304,7 @@ struct PrewarmData {
     boot_dir: PathBuf,
     settings: AppSettings,
     status: Option<DaemonStatus>,
+    status_meta: Option<(u64, SystemTime)>,
     extracted_stamp: Option<embedded_runtime::ExtractedStamp>,
     wg_summary: Option<golive_core::wireguard::WireGuardSummary>,
 }
@@ -301,6 +312,7 @@ struct PrewarmData {
 struct StartupSnapshot {
     dir: PathBuf,
     initial_status: Option<DaemonStatus>,
+    initial_meta: Option<(u64, SystemTime)>,
     custom_phoenix_exe: Option<PathBuf>,
     has_active_profile: bool,
     needs_singbox_verify: bool,
@@ -333,12 +345,14 @@ fn start_background_services_once(ctx: &BackgroundServicesCtx) {
         .unwrap_or_else(|| StartupSnapshot {
             dir: data_dir().unwrap_or_else(|_| std::env::temp_dir().join("ShareCordBR")),
             initial_status: None,
+            initial_meta: None,
             custom_phoenix_exe: None,
             has_active_profile: false,
             needs_singbox_verify: true,
         });
     let dir = snap.dir;
     let initial_status = snap.initial_status;
+    let initial_meta = snap.initial_meta;
     let custom_phoenix_exe = snap.custom_phoenix_exe;
     let has_active_profile = snap.has_active_profile;
     let needs_singbox_verify = snap.needs_singbox_verify;
@@ -380,6 +394,11 @@ fn start_background_services_once(ctx: &BackgroundServicesCtx) {
             }) {
                 Ok(tray) => {
                     *tray_slot_bg.lock().unwrap_or_else(|e| e.into_inner()) = Some(tray);
+                    h_tray.update_if(|s: &mut AppState, _| {
+                        s.last_tray_active = None;
+                        s.sync_tray();
+                        false
+                    });
                 }
                 Err(err) => {
                     eprintln!("tray unavailable: {err}");
@@ -535,8 +554,10 @@ fn start_background_services_once(ctx: &BackgroundServicesCtx) {
             let downloads_dir =
                 std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join("Downloads"));
             let mut last_seen = initial_status;
-            let mut last_meta = file_meta_stamp(&status_path);
+            let mut last_meta = initial_meta;
             let mut last_seq = 0u64;
+            let mut liveness_misses: u8 = 0;
+            let mut first_tick = true;
 
             while !STOP_POLLER.load(Ordering::Acquire) {
                 let was_active = last_seen.as_ref().is_some_and(|d| d.active);
@@ -546,32 +567,72 @@ fn start_background_services_once(ctx: &BackgroundServicesCtx) {
                 } else {
                     Duration::from_millis(3000)
                 };
+                let prev_seq = last_seq;
                 wake.wait_timeout(&mut last_seq, wait);
                 if STOP_POLLER.load(Ordering::Acquire) {
                     break;
                 }
+                let explicitly_woken = prev_seq != last_seq || first_tick;
+                first_tick = false;
 
                 let meta = file_meta_stamp(&status_path);
-                let should_read_status = if meta != last_meta {
-                    last_meta = meta;
+                let should_read_status = if explicitly_woken || meta != last_meta {
                     true
                 } else if was_active {
                     let pid = last_seen.as_ref().map_or(0, |d| d.pid);
                     let run_id = last_seen.as_ref().map_or("", |d| d.run_id.as_str());
-                    !is_daemon_process_alive(pid, run_id)
+                    if is_daemon_process_alive(pid, run_id) {
+                        liveness_misses = 0;
+                        false
+                    } else {
+                        liveness_misses = liveness_misses.saturating_add(1);
+                        liveness_misses >= 2
+                    }
                 } else {
                     false
                 };
 
                 if should_read_status {
-                    let next = read_daemon_status(&dir);
-                    if !daemon_status_visual_eq(&next, &last_seen) || next != last_seen {
+                    let next = match try_read_daemon_status(&dir) {
+                        DaemonStatusRead::TransientError => None,
+                        DaemonStatusRead::Missing => {
+                            last_meta = None;
+                            liveness_misses = 0;
+                            Some(None)
+                        }
+                        DaemonStatusRead::Ok(st) => {
+                            if st.active {
+                                last_meta = meta;
+                            } else {
+                                last_meta = if was_active { None } else { meta };
+                            }
+                            liveness_misses = 0;
+                            Some(Some(st))
+                        }
+                    };
+                    if let Some(next) = next
+                        && (explicitly_woken
+                            || !daemon_status_visual_eq(&next, &last_seen)
+                            || next != last_seen)
+                    {
                         let visual_changed = !daemon_status_visual_eq(&next, &last_seen);
                         last_seen = next.clone();
                         h_poll.update_if(move |s: &mut AppState, _| {
+                            if s.busy {
+                                return false;
+                            }
                             let prev_visual_eq = daemon_status_visual_eq(&s.daemon_status, &next);
                             if s.daemon_status != next {
-                                if let Some(ref d) = next
+                                let dropped_active = s.is_tunnel_active()
+                                    && !next.as_ref().is_some_and(|d| d.active);
+                                if dropped_active {
+                                    s.status_is_error = true;
+                                    s.status_message =
+                                        next.as_ref().and_then(|d| d.error.clone()).unwrap_or_else(
+                                            || "O túnel foi encerrado inesperadamente.".into(),
+                                        );
+                                    s.show_notice = true;
+                                } else if let Some(ref d) = next
                                     && !d.active
                                     && let Some(ref err) = d.error
                                 {
@@ -732,6 +793,8 @@ fn main() {
                 let boot_dir =
                     data_dir().unwrap_or_else(|_| std::env::temp_dir().join("ShareCordBR"));
                 let settings = load_settings(&boot_dir);
+                let status_path = status_file_path(&boot_dir);
+                let status_meta = file_meta_stamp(&status_path);
                 let status = read_daemon_status(&boot_dir);
                 let extracted_stamp = if cfg!(feature = "embed-runtime") {
                     embedded_runtime::quick_stamp_check(&boot_dir)
@@ -752,6 +815,7 @@ fn main() {
                     boot_dir,
                     settings,
                     status,
+                    status_meta,
                     extracted_stamp,
                     wg_summary,
                 })
@@ -763,6 +827,7 @@ fn main() {
                         let snap = StartupSnapshot {
                             dir: data.boot_dir.clone(),
                             initial_status: data.status.clone(),
+                            initial_meta: data.status_meta,
                             custom_phoenix_exe: data.settings.custom_phoenix_exe.clone(),
                             has_active_profile: data.wg_summary.is_some(),
                             needs_singbox_verify: data.extracted_stamp.is_none(),
