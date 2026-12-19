@@ -20,7 +20,10 @@ use golive_core::tunnel::{
     DaemonStatus, build_and_validate_config, diagnose_tunnel, probe_direct_tcp_rtt,
     probe_endpoint_rtt_ms, read_daemon_status, start_tunnel_elevated_with_hooks, stop_tunnel,
 };
-use golive_core::update::AppUpdateInfo;
+use golive_core::update::{
+    AppUpdateInfo, UpdateApplyError, check_for_app_update, download_update_to_staging,
+    spawn_relaunch_after_update, swap_executable_files,
+};
 use golive_core::wireguard::{
     WireGuardConfig, WireGuardSummary, discover_confs_in_limited, import_profile_file_parsed,
     load_profile_file,
@@ -28,10 +31,10 @@ use golive_core::wireguard::{
 use rune::el::text_fmt;
 use rune::tok::{Family, TextStyle, motion, radius, space};
 use rune::{
-    AppHandle, ChromeInsets, Color, Cx, El, FileDialogOptions, LineCap, Path, ScrollSpec,
-    SecretInput, Shape, TextEdit, Tray, TrayIcon, TrayItem, Tx, canvas, col, edit_access_opt, el,
-    hex, memo, oklch, row, secret_edit_access_opt, secret_input, spacer, text, text_input,
-    text_static,
+    AppHandle, ChromeInsets, Color, Cx, El, FileDialogOptions, LineCap, LoginItemOptions,
+    LoginItemStatus, Path, ScrollSpec, SecretInput, Shape, TextEdit, Tray, TrayIcon, TrayItem, Tx,
+    canvas, col, edit_access_opt, el, hex, memo, oklch, row, secret_edit_access_opt, secret_input,
+    spacer, text, text_input, text_static,
 };
 use std::borrow::Cow;
 use std::fs;
@@ -131,6 +134,22 @@ impl ProtonModalState {
     }
 }
 
+pub fn login_item_options() -> LoginItemOptions {
+    LoginItemOptions::new()
+        .app_id("ShareCordBR")
+        .arg("--autostart")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdatePhase {
+    Idle,
+    Checking,
+    Downloading { downloaded: u64, total: Option<u64> },
+    Verifying,
+    Applying,
+    Failed { message: String, not_writable: bool },
+}
+
 pub struct AppState {
     pub settings: AppSettings,
     pub data_dir: PathBuf,
@@ -154,7 +173,13 @@ pub struct AppState {
     pub status_is_error: bool,
     pub show_notice: bool,
     pub show_settings_modal: bool,
+    pub login_item_status: Option<LoginItemStatus>,
+    pub login_item_busy: bool,
     pub available_update: Option<AppUpdateInfo>,
+    pub show_update_modal: bool,
+    pub update_phase: UpdatePhase,
+    pub cancel_update: Arc<AtomicBool>,
+    pub update_gen: u64,
     pub drag_hover: bool,
     pub show_license_modal: bool,
     pub proton_modal: Option<Box<ProtonModalState>>,
@@ -259,7 +284,17 @@ impl AppState {
             status_is_error: false,
             show_notice: false,
             show_settings_modal: false,
+            login_item_status: if headless {
+                Some(LoginItemStatus::Disabled)
+            } else {
+                None
+            },
+            login_item_busy: false,
             available_update: None,
+            show_update_modal: false,
+            update_phase: UpdatePhase::Idle,
+            cancel_update: Arc::new(AtomicBool::new(false)),
+            update_gen: 0,
             drag_hover: false,
             show_license_modal: false,
             proton_modal: None,
@@ -300,10 +335,56 @@ impl AppState {
             "update-available" => {
                 s.apply_demo_ready_scene(false, RoutingMode::Full);
                 s.available_update = Some(AppUpdateInfo {
-                    version: "1.2.0".into(),
-                    release_url: "https://github.com/DocksDocks/ShareCordBR/releases/tag/v1.2.0"
+                    version: "1.3.0".into(),
+                    release_url: "https://github.com/DocksDocks/ShareCordBR/releases/tag/v1.3.0"
                         .into(),
+                    download_url: Some(
+                        "https://github.com/DocksDocks/ShareCordBR/releases/download/v1.3.0/ShareCordBR.exe"
+                            .into(),
+                    ),
+                    sha256: Some(
+                        "841638d83273084dc413ff98b052d1ad8ec7bb89f171f412c75f111b897e5e22".into(),
+                    ),
+                    asset_size: Some(41_099_776),
                 });
+            }
+            "update-modal" => {
+                s.apply_demo_ready_scene(false, RoutingMode::Full);
+                s.available_update = Some(AppUpdateInfo {
+                    version: "1.3.0".into(),
+                    release_url: "https://github.com/DocksDocks/ShareCordBR/releases/tag/v1.3.0"
+                        .into(),
+                    download_url: Some(
+                        "https://github.com/DocksDocks/ShareCordBR/releases/download/v1.3.0/ShareCordBR.exe"
+                            .into(),
+                    ),
+                    sha256: Some(
+                        "841638d83273084dc413ff98b052d1ad8ec7bb89f171f412c75f111b897e5e22".into(),
+                    ),
+                    asset_size: Some(41_099_776),
+                });
+                s.show_update_modal = true;
+            }
+            "update-downloading" => {
+                s.apply_demo_ready_scene(false, RoutingMode::Full);
+                s.available_update = Some(AppUpdateInfo {
+                    version: "1.3.0".into(),
+                    release_url: "https://github.com/DocksDocks/ShareCordBR/releases/tag/v1.3.0"
+                        .into(),
+                    download_url: Some(
+                        "https://github.com/DocksDocks/ShareCordBR/releases/download/v1.3.0/ShareCordBR.exe"
+                            .into(),
+                    ),
+                    sha256: Some(
+                        "841638d83273084dc413ff98b052d1ad8ec7bb89f171f412c75f111b897e5e22".into(),
+                    ),
+                    asset_size: Some(41_099_776),
+                });
+                s.show_update_modal = true;
+                s.update_phase = UpdatePhase::Downloading {
+                    downloaded: 19_200_000,
+                    total: Some(41_099_776),
+                };
             }
             "active-phoenix" => {
                 s.settings.target_mode = TargetMode::Phoenix;
@@ -991,6 +1072,9 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     if s.show_settings_modal {
         root = root.child(render_settings_modal(s, p));
     }
+    if s.show_update_modal && s.available_update.is_some() {
+        root = root.child(render_update_modal(s, p));
+    }
     if let Some(pm) = s.proton_modal.as_deref() {
         root = root.child(render_proton_modal(s, pm, p));
     }
@@ -1192,6 +1276,7 @@ fn render_titlebar(s: &AppState, p: Palette, dark: bool, scale: f32, insets: Chr
             dark,
             scale.to_bits(),
             s.show_settings_modal,
+            s.show_update_modal,
             update_ver,
             insets.leading.to_bits(),
             insets.trailing.to_bits(),
@@ -1219,23 +1304,22 @@ fn render_titlebar(s: &AppState, p: Palette, dark: bool, scale: f32, insets: Chr
                         .size(26.0, 26.0)
                         .center()
                         .radius(7.0)
-                        .fill(p.emerald.alpha(0.16))
+                        .fill(if s.show_update_modal {
+                            p.emerald.alpha(0.28)
+                        } else {
+                            p.emerald.alpha(0.16)
+                        })
                         .border(p.hair, p.emerald.alpha(0.45))
                         .focusable(true)
                         .hover(p.emerald.alpha(0.28))
                         .press(p.emerald.alpha(0.36))
-                        .on_press(|s: &mut AppState, tx: &mut Tx| {
-                            let Some(url) =
-                                s.available_update.as_ref().map(|u| u.release_url.clone())
-                            else {
-                                return;
-                            };
-                            if let Err(err) = tx.open_url(&url) {
-                                s.status_is_error = true;
-                                s.show_notice = true;
-                                s.status_message = format!(
-                                    "Não foi possível abrir a página de atualização ({err})."
-                                );
+                        .on_press(|s: &mut AppState| {
+                            if s.available_update.is_some() {
+                                s.show_settings_modal = false;
+                                if matches!(s.update_phase, UpdatePhase::Failed { .. }) {
+                                    s.update_phase = UpdatePhase::Idle;
+                                }
+                                s.show_update_modal = true;
                             }
                         })
                         .child(update_icon(p.emerald)),
@@ -1257,7 +1341,12 @@ fn render_titlebar(s: &AppState, p: Palette, dark: bool, scale: f32, insets: Chr
                 .focusable(true)
                 .hover(p.hover)
                 .press(p.press)
-                .on_press(|s: &mut AppState| s.show_settings_modal = !s.show_settings_modal)
+                .on_press(|s: &mut AppState| {
+                    if !matches!(s.update_phase, UpdatePhase::Applying) {
+                        s.show_update_modal = false;
+                    }
+                    s.show_settings_modal = !s.show_settings_modal;
+                })
                 .child(gear_icon(if s.show_settings_modal {
                     p.text
                 } else {
@@ -2160,8 +2249,8 @@ fn render_settings_modal(s: &AppState, p: Palette) -> El {
         .label("Configurações")
         .modal_tx(true, |s: &mut AppState, _| s.show_settings_modal = false)
         .w(440.0)
-        .padding(18.0)
-        .gap(11.0)
+        .padding(16.0)
+        .gap(9.0)
         .radius(14.0)
         .continuous_corners()
         .fill(p.surface)
@@ -2199,6 +2288,57 @@ fn render_settings_modal(s: &AppState, p: Palette) -> El {
                 s.persist_settings();
             },
         ))
+        .child(switch_row(
+            p,
+            "toggle-autostart",
+            "Iniciar com o Windows",
+            matches!(s.login_item_status, Some(LoginItemStatus::Enabled)),
+            !s.login_item_busy && !s.busy,
+            toggle_autostart_async,
+        ));
+
+    if s.login_item_status == Some(LoginItemStatus::RequiresApproval) {
+        dialog = dialog.child(
+            row()
+                .key("autostart-approval-hint")
+                .w_full()
+                .px(8.0)
+                .py(5.0)
+                .gap(8.0)
+                .center_y()
+                .justify_between()
+                .radius(8.0)
+                .fill(p.amber.alpha(0.12))
+                .border(p.hair, p.amber.alpha(0.35))
+                .child(
+                    text_static("Desativado no Gerenciador de Tarefas do Windows")
+                        .font(T_CAPTION)
+                        .color(p.amber)
+                        .grow(1.0)
+                        .wrap(),
+                )
+                .child(compact_button(
+                    "btn-open-startup-settings",
+                    "Abrir",
+                    BtnTone::Subtle,
+                    p,
+                    true,
+                    |s, tx| {
+                        if !s.headless
+                            && let Err(err) = tx.open_url("ms-settings:startupapps")
+                        {
+                            s.status_is_error = true;
+                            s.show_notice = true;
+                            s.status_message = format!(
+                                "Não foi possível abrir os aplicativos de inicialização ({err})."
+                            );
+                        }
+                    },
+                )),
+        );
+    }
+
+    dialog = dialog
         .child(hairline("settings-div-2", p))
         .child(custom_row)
         .child(tech_box);
@@ -2284,6 +2424,663 @@ fn switch_row(
             .on_press(on_toggle);
     }
     r
+}
+
+fn format_mb_pt_br(bytes: u64) -> String {
+    let tenths = (bytes as f64 / (1024.0 * 1024.0) * 10.0).round() as u64;
+    format!("{},{} MB", tenths / 10, tenths % 10)
+}
+
+fn close_update_modal(s: &mut AppState) {
+    if matches!(s.update_phase, UpdatePhase::Applying) {
+        return;
+    }
+    if matches!(
+        s.update_phase,
+        UpdatePhase::Checking | UpdatePhase::Downloading { .. } | UpdatePhase::Verifying
+    ) {
+        cancel_self_update(s);
+    }
+    s.show_update_modal = false;
+}
+
+fn cancel_self_update(s: &mut AppState) {
+    if matches!(s.update_phase, UpdatePhase::Applying) {
+        return;
+    }
+    s.cancel_update.store(true, Ordering::Release);
+    s.update_gen = s.update_gen.wrapping_add(1);
+    s.update_phase = UpdatePhase::Idle;
+}
+
+fn toggle_autostart_async(s: &mut AppState) {
+    let want_enable = !matches!(s.login_item_status, Some(LoginItemStatus::Enabled));
+    let opts = login_item_options();
+    if s.headless {
+        // Keep headless tests completely isolated from the host Windows Registry
+        // (`Runtime::new` does not automatically enable Rune's in-memory login_item store).
+        s.login_item_status = Some(if want_enable {
+            LoginItemStatus::Enabled
+        } else {
+            LoginItemStatus::Disabled
+        });
+        return;
+    }
+    if s.login_item_busy {
+        return;
+    }
+    let Some(handle) = s.app_handle.clone() else {
+        return;
+    };
+    s.login_item_busy = true;
+    let spawn_res = spawn_guarded("login-item-toggle", move || {
+        let res = if want_enable {
+            rune::login_item::enable_with(&opts)
+        } else {
+            rune::login_item::disable_with(&opts)
+        };
+        let status = rune::login_item::status_with(&opts);
+        handle.update(move |s: &mut AppState, _| {
+            s.login_item_busy = false;
+            s.login_item_status = Some(status);
+            match res {
+                Ok(LoginItemStatus::RequiresApproval) => {
+                    s.status_is_error = false;
+                    s.show_notice = true;
+                    s.status_message =
+                        "Reative o ShareCordBR em Gerenciador de Tarefas → Aplicativos de inicialização."
+                            .into();
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    s.status_is_error = true;
+                    s.show_notice = true;
+                    s.status_message = format!("Não foi possível alterar a inicialização ({err}).");
+                }
+            }
+        });
+    });
+    if spawn_res.is_err() {
+        s.login_item_busy = false;
+        s.status_is_error = true;
+        s.show_notice = true;
+        s.status_message = "Não foi possível alterar a inicialização agora.".into();
+    }
+}
+
+fn start_self_update_async(s: &mut AppState) {
+    if matches!(
+        s.update_phase,
+        UpdatePhase::Checking
+            | UpdatePhase::Downloading { .. }
+            | UpdatePhase::Verifying
+            | UpdatePhase::Applying
+    ) {
+        return;
+    }
+    let Some(mut info) = s.available_update.clone() else {
+        return;
+    };
+    s.update_gen = s.update_gen.wrapping_add(1);
+    let my_gen = s.update_gen;
+    s.cancel_update.store(false, Ordering::Release);
+
+    if s.headless {
+        s.update_phase = UpdatePhase::Downloading {
+            downloaded: 0,
+            total: info.asset_size,
+        };
+        return;
+    }
+    let Some(handle) = s.app_handle.clone() else {
+        return;
+    };
+
+    s.update_phase = if info.can_self_update() {
+        UpdatePhase::Downloading {
+            downloaded: 0,
+            total: info.asset_size,
+        }
+    } else {
+        UpdatePhase::Checking
+    };
+
+    let cancel = Arc::clone(&s.cancel_update);
+    let data_dir = s.data_dir.clone();
+
+    let spawn_res = spawn_guarded("app-self-update", move || {
+        let report_failure = |handle: &AppHandle<AppState>, err: UpdateApplyError| {
+            if matches!(err, UpdateApplyError::Cancelled) {
+                return;
+            }
+            let not_writable = matches!(err, UpdateApplyError::NotWritable(_));
+            let message = err.to_string();
+            handle.update_if(move |s: &mut AppState, _| {
+                if s.update_gen == my_gen {
+                    s.update_phase = UpdatePhase::Failed {
+                        message,
+                        not_writable,
+                    };
+                    true
+                } else {
+                    false
+                }
+            });
+        };
+
+        if !info.can_self_update() {
+            let Some(refreshed) = check_for_app_update(env!("CARGO_PKG_VERSION")) else {
+                report_failure(
+                    &handle,
+                    UpdateApplyError::MissingMetadata(
+                        "Não foi possível obter os dados de verificação da release. Baixe pela página do GitHub."
+                            .into(),
+                    ),
+                );
+                return;
+            };
+            if cancel.load(Ordering::Acquire) {
+                return;
+            }
+            if !refreshed.can_self_update() {
+                report_failure(
+                    &handle,
+                    UpdateApplyError::MissingMetadata(
+                        "Esta release não traz hash SHA-256 para atualização automática. Baixe pela página do GitHub."
+                            .into(),
+                    ),
+                );
+                return;
+            }
+            info = refreshed.clone();
+            handle.update_if(move |s: &mut AppState, _| {
+                if s.update_gen == my_gen {
+                    s.available_update = Some(refreshed);
+                    s.update_phase = UpdatePhase::Downloading {
+                        downloaded: 0,
+                        total: info.asset_size,
+                    };
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+
+        let current_exe = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(err) => {
+                report_failure(
+                    &handle,
+                    UpdateApplyError::Apply(format!(
+                        "Não foi possível localizar o executável atual ({err})."
+                    )),
+                );
+                return;
+            }
+        };
+        let Some(exe_dir) = current_exe.parent() else {
+            report_failure(
+                &handle,
+                UpdateApplyError::Apply("Pasta do executável inválida.".into()),
+            );
+            return;
+        };
+
+        let mut last_push = std::time::Instant::now()
+            .checked_sub(Duration::from_millis(200))
+            .unwrap_or_else(std::time::Instant::now);
+        let mut last_pct: u64 = u64::MAX;
+
+        let staged_tmp =
+            match download_update_to_staging(&info, exe_dir, &cancel, |downloaded, total| {
+                let pct = total
+                    .filter(|&t| t > 0)
+                    .map(|t| downloaded.saturating_mul(100) / t)
+                    .unwrap_or(0);
+                let finished = total.is_some_and(|t| downloaded >= t);
+                let now = std::time::Instant::now();
+                if finished
+                    || pct != last_pct
+                        && (now.duration_since(last_push) >= Duration::from_millis(80) || pct == 0)
+                    || now.duration_since(last_push) >= Duration::from_millis(200)
+                {
+                    last_push = now;
+                    last_pct = pct;
+                    let h = handle.clone();
+                    h.update_if(move |s: &mut AppState, _| {
+                        if s.update_gen == my_gen {
+                            s.update_phase = if finished {
+                                UpdatePhase::Verifying
+                            } else {
+                                UpdatePhase::Downloading { downloaded, total }
+                            };
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                }
+            }) {
+                Ok(path) => path,
+                Err(err) => {
+                    report_failure(&handle, err);
+                    return;
+                }
+            };
+
+        if cancel.load(Ordering::Acquire) {
+            let _ = fs::remove_file(&staged_tmp);
+            return;
+        }
+
+        handle.update_if(move |s: &mut AppState, _| {
+            if s.update_gen == my_gen {
+                s.update_phase = UpdatePhase::Applying;
+                true
+            } else {
+                false
+            }
+        });
+
+        if read_daemon_status(&data_dir).is_some_and(|d| d.active)
+            && let Err(err) = stop_tunnel(&data_dir)
+        {
+            let _ = fs::remove_file(&staged_tmp);
+            report_failure(
+                &handle,
+                UpdateApplyError::Apply(format!(
+                    "Não foi possível encerrar o túnel antes de atualizar ({err})."
+                )),
+            );
+            return;
+        }
+
+        let backup_exe = match swap_executable_files(&current_exe, &staged_tmp) {
+            Ok(p) => p,
+            Err(err) => {
+                report_failure(&handle, err);
+                return;
+            }
+        };
+
+        // Release single-instance pipe before starting the replacement executable.
+        rune::release_instance();
+        match spawn_relaunch_after_update(&current_exe, &backup_exe) {
+            Ok(()) => {
+                handle.quit();
+            }
+            Err(err) => {
+                report_failure(&handle, err);
+            }
+        }
+    });
+
+    if spawn_res.is_err() {
+        s.update_phase = UpdatePhase::Failed {
+            message: "Não foi possível iniciar a atualização agora.".into(),
+            not_writable: false,
+        };
+    }
+}
+
+fn render_update_modal(s: &AppState, p: Palette) -> El {
+    let Some(info) = s.available_update.as_ref() else {
+        return el().key("update-empty");
+    };
+    let is_applying = matches!(s.update_phase, UpdatePhase::Applying);
+    let can_close = !is_applying;
+
+    let close_btn = row()
+        .key("btn-close-update")
+        .role("button")
+        .label("Fechar")
+        .size(26.0, 26.0)
+        .center()
+        .radius(7.0)
+        .fill(p.well)
+        .border(p.hair, p.border)
+        .focusable(can_close)
+        .hover(if can_close { p.hover } else { p.well })
+        .press(if can_close { p.press } else { p.well })
+        .on_press(|s: &mut AppState| close_update_modal(s))
+        .child(close_icon("close-icon-update", p.text_secondary));
+
+    let version_line = format!("ShareCordBR {} → {}", app_display_version(), info.version);
+    let detail_line = match info.asset_size {
+        Some(sz) => format!(
+            "Download direto do GitHub • {} • Verificação SHA-256",
+            format_mb_pt_br(sz)
+        ),
+        None => "Verificação de integridade SHA-256 antes de aplicar.".to_owned(),
+    };
+
+    let mut info_box = col()
+        .key("update-info-box")
+        .w_full()
+        .padding(12.0)
+        .gap(4.0)
+        .radius(10.0)
+        .fill(p.well)
+        .border(p.hair, p.border)
+        .child(text(version_line).font(T_ROW).color(p.text))
+        .child(
+            text(detail_line)
+                .font(T_CAPTION)
+                .color(p.text_secondary)
+                .w_full()
+                .wrap(),
+        );
+    if s.is_tunnel_active() && matches!(s.update_phase, UpdatePhase::Idle) {
+        info_box = info_box.child(
+            text_static("O túnel ativo será desconectado antes de reiniciar.")
+                .font(T_CAPTION)
+                .color(p.amber)
+                .w_full()
+                .wrap(),
+        );
+    }
+
+    let mut dialog = col()
+        .key("update-dialog")
+        .role("dialog")
+        .label("Atualização disponível")
+        .modal_tx(can_close, |s: &mut AppState, _| close_update_modal(s))
+        .w(420.0)
+        .padding(20.0)
+        .gap(12.0)
+        .radius(16.0)
+        .continuous_corners()
+        .fill(p.surface)
+        .border(p.hair, p.border_strong)
+        .shadow(8.0, 24.0, p.shadow)
+        .child(
+            row()
+                .key("update-header")
+                .w_full()
+                .center_y()
+                .justify_between()
+                .child(
+                    text_static("Atualização disponível")
+                        .font(T_BRAND)
+                        .color(p.text),
+                )
+                .child(close_btn),
+        )
+        .child(info_box);
+
+    let track_w = 380.0;
+    match &s.update_phase {
+        UpdatePhase::Idle => {
+            dialog = dialog
+                .child(hero_cta_button(
+                    "btn-start-update",
+                    "Baixar e atualizar agora",
+                    p.indigo,
+                    p.indigo_hi,
+                    true,
+                    p,
+                    |s, _| start_self_update_async(s),
+                ))
+                .child(compact_button(
+                    "btn-update-github",
+                    "Abrir no GitHub",
+                    BtnTone::Subtle,
+                    p,
+                    true,
+                    |s, tx| {
+                        if !s.headless
+                            && let Some(url) =
+                                s.available_update.as_ref().map(|u| u.release_url.clone())
+                            && let Err(err) = tx.open_url(&url)
+                        {
+                            s.update_phase = UpdatePhase::Failed {
+                                message: format!("Não foi possível abrir o navegador ({err})."),
+                                not_writable: false,
+                            };
+                        }
+                    },
+                ));
+        }
+        UpdatePhase::Checking => {
+            dialog = dialog
+                .child(
+                    col()
+                        .key("update-progress-group")
+                        .w_full()
+                        .gap(6.0)
+                        .child(
+                            text_static("Consultando release no GitHub…")
+                                .font(T_CAPTION)
+                                .color(p.text_secondary),
+                        )
+                        .child(
+                            el().key("update-progress-track")
+                                .w(track_w)
+                                .h(8.0)
+                                .radius(4.0)
+                                .fill(p.well)
+                                .border(p.hair, p.border)
+                                .child(
+                                    el().key("update-progress-fill")
+                                        .w(track_w * 0.15)
+                                        .h(8.0)
+                                        .radius(4.0)
+                                        .fill(p.emerald),
+                                ),
+                        ),
+                )
+                .child(hero_cta_button(
+                    "btn-cancel-update",
+                    "Cancelar download",
+                    p.control_bg,
+                    p.control_bg,
+                    true,
+                    p,
+                    |s, _| cancel_self_update(s),
+                ));
+        }
+        UpdatePhase::Downloading { downloaded, total } => {
+            let (label, frac) = match total {
+                Some(t) if *t > 0 => {
+                    let f = (*downloaded as f32 / *t as f32).clamp(0.0, 1.0);
+                    let pct = (f * 100.0).round() as u32;
+                    (
+                        format!(
+                            "Baixando atualização… {} / {} ({pct}%)",
+                            format_mb_pt_br(*downloaded),
+                            format_mb_pt_br(*t)
+                        ),
+                        f,
+                    )
+                }
+                _ => (
+                    format!("Baixando atualização… {}", format_mb_pt_br(*downloaded)),
+                    0.35,
+                ),
+            };
+            dialog = dialog
+                .child(
+                    col()
+                        .key("update-progress-group")
+                        .w_full()
+                        .gap(6.0)
+                        .child(text(label).font(T_CAPTION).color(p.text_secondary))
+                        .child(
+                            el().key("update-progress-track")
+                                .w(track_w)
+                                .h(8.0)
+                                .radius(4.0)
+                                .fill(p.well)
+                                .border(p.hair, p.border)
+                                .child(
+                                    el().key("update-progress-fill")
+                                        .w((track_w * frac).clamp(0.0, track_w))
+                                        .h(8.0)
+                                        .radius(4.0)
+                                        .fill(p.emerald),
+                                ),
+                        ),
+                )
+                .child(hero_cta_button(
+                    "btn-cancel-update",
+                    "Cancelar download",
+                    p.control_bg,
+                    p.control_bg,
+                    true,
+                    p,
+                    |s, _| cancel_self_update(s),
+                ));
+        }
+        UpdatePhase::Verifying => {
+            dialog = dialog
+                .child(
+                    col()
+                        .key("update-progress-group")
+                        .w_full()
+                        .gap(6.0)
+                        .child(
+                            text_static("Verificando integridade SHA-256…")
+                                .font(T_CAPTION)
+                                .color(p.text_secondary),
+                        )
+                        .child(
+                            el().key("update-progress-track")
+                                .w(track_w)
+                                .h(8.0)
+                                .radius(4.0)
+                                .fill(p.well)
+                                .border(p.hair, p.border)
+                                .child(
+                                    el().key("update-progress-fill")
+                                        .w(track_w)
+                                        .h(8.0)
+                                        .radius(4.0)
+                                        .fill(p.emerald),
+                                ),
+                        ),
+                )
+                .child(hero_cta_button(
+                    "btn-update-applying",
+                    "Aplicando atualização…",
+                    p.indigo,
+                    p.indigo,
+                    false,
+                    p,
+                    |_, _| {},
+                ));
+        }
+        UpdatePhase::Applying => {
+            dialog = dialog
+                .child(
+                    col()
+                        .key("update-progress-group")
+                        .w_full()
+                        .gap(6.0)
+                        .child(
+                            text_static("Aplicando atualização e reiniciando…")
+                                .font(T_CAPTION)
+                                .color(p.text_secondary),
+                        )
+                        .child(
+                            el().key("update-progress-track")
+                                .w(track_w)
+                                .h(8.0)
+                                .radius(4.0)
+                                .fill(p.well)
+                                .border(p.hair, p.border)
+                                .child(
+                                    el().key("update-progress-fill")
+                                        .w(track_w)
+                                        .h(8.0)
+                                        .radius(4.0)
+                                        .fill(p.emerald),
+                                ),
+                        ),
+                )
+                .child(hero_cta_button(
+                    "btn-update-applying",
+                    "Aplicando atualização…",
+                    p.indigo,
+                    p.indigo,
+                    false,
+                    p,
+                    |_, _| {},
+                ));
+        }
+        UpdatePhase::Failed {
+            message,
+            not_writable,
+        } => {
+            dialog = dialog.child(
+                row()
+                    .key("update-error-box")
+                    .w_full()
+                    .px(12.0)
+                    .py(9.0)
+                    .radius(8.0)
+                    .fill(p.crimson.alpha(0.12))
+                    .border(p.hair, p.crimson.alpha(0.35))
+                    .child(
+                        text(message.as_str())
+                            .font(T_CAPTION)
+                            .color(p.crimson)
+                            .w_full()
+                            .wrap(),
+                    ),
+            );
+            if *not_writable {
+                dialog = dialog.child(hero_cta_button(
+                    "btn-update-github",
+                    "Abrir no GitHub",
+                    p.indigo,
+                    p.indigo_hi,
+                    true,
+                    p,
+                    |s, tx| {
+                        if !s.headless
+                            && let Some(url) =
+                                s.available_update.as_ref().map(|u| u.release_url.clone())
+                        {
+                            let _ = tx.open_url(&url);
+                        }
+                    },
+                ));
+            } else {
+                dialog = dialog
+                    .child(hero_cta_button(
+                        "btn-start-update",
+                        "Tentar novamente",
+                        p.indigo,
+                        p.indigo_hi,
+                        true,
+                        p,
+                        |s, _| start_self_update_async(s),
+                    ))
+                    .child(compact_button(
+                        "btn-update-github",
+                        "Abrir no GitHub",
+                        BtnTone::Subtle,
+                        p,
+                        true,
+                        |s, tx| {
+                            if !s.headless
+                                && let Some(url) =
+                                    s.available_update.as_ref().map(|u| u.release_url.clone())
+                            {
+                                let _ = tx.open_url(&url);
+                            }
+                        },
+                    ));
+            }
+        }
+    }
+
+    el().key("update-scrim")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(Color::BLACK.alpha(0.60))
+        .center()
+        .child(dialog)
 }
 
 fn render_proton_modal(s: &AppState, pm: &ProtonModalState, p: Palette) -> El {
@@ -3890,7 +4687,84 @@ mod tests {
             env,
         );
         updatable.frame(0.0);
-        assert!(updatable.try_click("btn-update").is_ok());
+        updatable
+            .try_click("btn-update")
+            .expect("open update modal");
+        updatable.frame(1.0 / 60.0);
+        assert!(updatable.state.show_update_modal);
+
+        updatable
+            .try_click("btn-close-update")
+            .expect("close update modal");
+        updatable.frame(1.0 / 60.0);
+        assert!(!updatable.state.show_update_modal);
+    }
+
+    #[test]
+    fn update_modal_starts_and_cancels_download_in_headless() {
+        rune::ensure_el_hooks();
+        let env = Env {
+            system_dark: true,
+            scale: 1.5,
+        };
+        let mut rt = Runtime::new(
+            AppState::for_scene("update-available"),
+            view,
+            (500.0, 610.0),
+            env,
+        );
+        rt.frame(0.0);
+        rt.try_click("btn-update").expect("open update modal");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.show_update_modal);
+        assert_eq!(rt.state.update_phase, UpdatePhase::Idle);
+
+        rt.try_click("btn-start-update")
+            .expect("start update download");
+        rt.frame(1.0 / 60.0);
+        assert!(matches!(
+            rt.state.update_phase,
+            UpdatePhase::Downloading { .. }
+        ));
+
+        rt.try_click("btn-cancel-update")
+            .expect("cancel update download");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.update_phase, UpdatePhase::Idle);
+        assert!(rt.state.cancel_update.load(Ordering::Acquire));
+
+        rt.try_click("btn-close-update")
+            .expect("close update modal");
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.show_update_modal);
+    }
+
+    #[test]
+    fn autostart_switch_toggles_login_item_in_settings_modal() {
+        rune::ensure_el_hooks();
+        let env = Env {
+            system_dark: true,
+            scale: 1.5,
+        };
+        let mut rt = Runtime::new(AppState::for_scene("ready"), view, (500.0, 610.0), env);
+        rt.frame(0.0);
+        rt.try_click("btn-settings").expect("settings button click");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.login_item_status, Some(LoginItemStatus::Disabled));
+
+        rt.try_click("toggle-autostart")
+            .expect("enable autostart switch");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.login_item_status, Some(LoginItemStatus::Enabled));
+
+        rt.try_click("toggle-autostart")
+            .expect("disable autostart switch");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.login_item_status, Some(LoginItemStatus::Disabled));
+
+        rt.state.login_item_status = Some(LoginItemStatus::RequiresApproval);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.try_click("btn-open-startup-settings").is_ok());
     }
 
     #[test]
@@ -3972,6 +4846,8 @@ mod tests {
             "idle",
             "ready",
             "update-available",
+            "update-modal",
+            "update-downloading",
             "active-phoenix",
             "active-split",
             "settings",

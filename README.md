@@ -54,6 +54,7 @@ Clique no ícone de engrenagem (**⚙**) no canto superior direito para abrir as
 
 - **Reiniciar Discord ao conectar:** fecha conexões antigas para o Discord já entrar direto pelo túnel.
 - **Manter na bandeja ao fechar:** deixa o app funcionando ao lado do relógio quando você fecha a janela.
+- **Iniciar com o Windows:** registra o app nos *Aplicativos de inicialização* do Gerenciador de Tarefas e inicia discretamente na bandeja (sem precisar de instalador).
 - **Discord Phoenix portátil:** permite apontar manualmente um executável personalizado (`.exe`).
 - **Atualizar:** atualiza a lista de instalações detectadas do Discord.
 - **Validar / Testar conexão:** checa o perfil WireGuard e mede `RX / TX` reais do adaptador `ShareCordBR`.
@@ -70,7 +71,7 @@ Clique no ícone de engrenagem (**⚙**) no canto superior direito para abrir as
 - **Preciso pagar VPN ou ter conta no Proton?** Não. O plano gratuito do Proton VPN não tem limite mensal de dados, e o ShareCordBR também aceita qualquer arquivo `.conf` WireGuard fora do Brasil.
 - **Afeta o ping dos meus jogos?** Não. Apenas os processos selecionados do Discord usam o túnel; jogos, navegador e outros apps continuam saindo direto pela sua internet no Brasil.
 - **Altera arquivos do Discord?** Não. Nenhum executável ou arquivo (`app.asar`) do Discord é modificado.
-- **Como fico sabendo de atualizações?** Quando houver uma nova release estável no GitHub, um ícone verde discreto de download aparece automaticamente ao lado de `ShareCordBR` no topo da janela.
+- **Como fico sabendo de atualizações?** Quando houver uma nova release estável no GitHub, um ícone verde discreto de download aparece ao lado de `ShareCordBR` no topo da janela. Ao clicar, o app baixa o novo `ShareCordBR.exe`, valida o hash SHA-256 oficial e reinicia sozinho — sem instalador (com botão **Abrir no GitHub** como alternativa se a pasta não permitir escrita).
 
 ---
 

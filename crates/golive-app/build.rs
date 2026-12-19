@@ -95,6 +95,7 @@ fn main() {
         res.set_icon("assets/sharecord-br.ico");
         res.set("ProductName", "ShareCordBR");
         res.set("FileDescription", "ShareCordBR");
+        res.set("CompanyName", "ShareCordBR");
         if let Err(err) = res.compile() {
             panic!("Failed to compile Windows icon/version resources: {err}");
         }
