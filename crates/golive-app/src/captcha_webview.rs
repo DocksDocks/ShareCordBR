@@ -689,186 +689,212 @@ mod win_impl {
         data_dir: &Path,
         handle: &CaptchaWindowHandle,
     ) -> CaptchaWindowOutcome {
-        let com_hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-        if com_hr.is_err() {
-            return CaptchaWindowOutcome::Unavailable;
-        }
-        let _com_guard = ComGuard;
-
         let profile_dir = data_dir.join("captcha-webview");
-        if fs::create_dir_all(&profile_dir).is_err() {
-            return CaptchaWindowOutcome::Unavailable;
-        }
-        prune_stale_browser_metrics(&profile_dir);
+        let browser_pid = Cell::new(0u32);
+        let modal_outcome = {
+            let com_hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+            if com_hr.is_err() {
+                return CaptchaWindowOutcome::Unavailable;
+            }
+            let _com_guard = ComGuard;
 
-        CLASS_ONCE.call_once(|| {
+            if fs::create_dir_all(&profile_dir).is_err() {
+                return CaptchaWindowOutcome::Unavailable;
+            }
+            prune_stale_browser_metrics(&profile_dir);
+
+            CLASS_ONCE.call_once(|| {
+                let hinst = unsafe {
+                    windows::Win32::System::LibraryLoader::GetModuleHandleW(None)
+                        .unwrap_or_default()
+                };
+                let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
+                let brush = unsafe { CreateSolidBrush(COLORREF(0x001D_1614)) };
+                let wc = WNDCLASSW {
+                    lpfnWndProc: Some(wndproc),
+                    hInstance: hinst.into(),
+                    hCursor: cursor,
+                    hbrBackground: brush,
+                    lpszClassName: CLASS_NAME,
+                    ..Default::default()
+                };
+                let atom = unsafe { RegisterClassW(&wc) };
+                if atom == 0 && !brush.is_invalid() {
+                    unsafe {
+                        let _ = DeleteObject(HGDIOBJ(brush.0));
+                    }
+                }
+            });
+
+            let init_dpi = unsafe { GetDpiForSystem() }.max(96);
+            let (width, height) = sized_window_rect(init_dpi);
+            let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+            let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+            let x = if screen_w > width {
+                (screen_w - width) / 2
+            } else {
+                CW_USEDEFAULT
+            };
+            let y = if screen_h > height {
+                (screen_h - height) / 2
+            } else {
+                CW_USEDEFAULT
+            };
+
             let hinst = unsafe {
                 windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap_or_default()
             };
-            let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
-            let brush = unsafe { CreateSolidBrush(COLORREF(0x001D_1614)) };
-            let wc = WNDCLASSW {
-                lpfnWndProc: Some(wndproc),
-                hInstance: hinst.into(),
-                hCursor: cursor,
-                hbrBackground: brush,
-                lpszClassName: CLASS_NAME,
-                ..Default::default()
+            let title_w = to_wide("Verificação humana — Proton");
+            let Ok(hwnd) = (unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    CLASS_NAME,
+                    PCWSTR(title_w.as_ptr()),
+                    MODAL_STYLE,
+                    x,
+                    y,
+                    width,
+                    height,
+                    None,
+                    None,
+                    Some(hinst.into()),
+                    None,
+                )
+            }) else {
+                return CaptchaWindowOutcome::Unavailable;
             };
-            let atom = unsafe { RegisterClassW(&wc) };
-            if atom == 0 && !brush.is_invalid() {
+
+            let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+            let (mut mon_dpi_x, mut mon_dpi_y) = (init_dpi, init_dpi);
+            if unsafe { GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut mon_dpi_x, &mut mon_dpi_y) }
+                .is_ok()
+                && mon_dpi_x >= 96
+                && mon_dpi_x != init_dpi
+            {
+                let (mw, mh) = sized_window_rect(mon_dpi_x);
+                let mx = if screen_w > mw {
+                    (screen_w - mw) / 2
+                } else {
+                    x
+                };
+                let my = if screen_h > mh {
+                    (screen_h - mh) / 2
+                } else {
+                    y
+                };
                 unsafe {
-                    let _ = DeleteObject(HGDIOBJ(brush.0));
+                    let _ = SetWindowPos(hwnd, None, mx, my, mw, mh, SWP_NOZORDER | SWP_NOACTIVATE);
                 }
             }
-        });
 
-        let init_dpi = unsafe { GetDpiForSystem() }.max(96);
-        let (width, height) = sized_window_rect(init_dpi);
-        let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-        let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
-        let x = if screen_w > width {
-            (screen_w - width) / 2
-        } else {
-            CW_USEDEFAULT
-        };
-        let y = if screen_h > height {
-            (screen_h - height) / 2
-        } else {
-            CW_USEDEFAULT
-        };
-
-        let hinst = unsafe {
-            windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap_or_default()
-        };
-        let title_w = to_wide("Verificação humana — Proton");
-        let Ok(hwnd) = (unsafe {
-            CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
-                CLASS_NAME,
-                PCWSTR(title_w.as_ptr()),
-                MODAL_STYLE,
-                x,
-                y,
-                width,
-                height,
-                None,
-                None,
-                Some(hinst.into()),
-                None,
-            )
-        }) else {
-            return CaptchaWindowOutcome::Unavailable;
-        };
-
-        let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-        let (mut mon_dpi_x, mut mon_dpi_y) = (init_dpi, init_dpi);
-        if unsafe { GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut mon_dpi_x, &mut mon_dpi_y) }
-            .is_ok()
-            && mon_dpi_x >= 96
-            && mon_dpi_x != init_dpi
-        {
-            let (mw, mh) = sized_window_rect(mon_dpi_x);
-            let mx = if screen_w > mw {
-                (screen_w - mw) / 2
-            } else {
-                x
-            };
-            let my = if screen_h > mh {
-                (screen_h - mh) / 2
-            } else {
-                y
-            };
+            apply_window_icon(hwnd);
+            let dark_mode = BOOL(1);
+            let caption_color = COLORREF(0x001D_1614); // #14161D (BGR)
             unsafe {
-                let _ = SetWindowPos(hwnd, None, mx, my, mw, mh, SWP_NOZORDER | SWP_NOACTIVATE);
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE,
+                    (&raw const dark_mode).cast(),
+                    std::mem::size_of::<BOOL>() as u32,
+                );
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_CAPTION_COLOR,
+                    (&raw const caption_color).cast(),
+                    std::mem::size_of::<COLORREF>() as u32,
+                );
             }
-        }
 
-        apply_window_icon(hwnd);
-        let dark_mode = BOOL(1);
-        let caption_color = COLORREF(0x001D_1614); // #14161D (BGR)
-        unsafe {
-            let _ = DwmSetWindowAttribute(
+            let controller_slot: Rc<RefCell<Option<ICoreWebView2Controller>>> =
+                Rc::new(RefCell::new(None));
+            let tokens_slot: Rc<RefCell<EventTokens>> =
+                Rc::new(RefCell::new(EventTokens::default()));
+            let state_box = Box::new(WindowState {
+                controller: Rc::clone(&controller_slot),
+                tokens: Rc::clone(&tokens_slot),
+                destroyed: Cell::new(false),
+            });
+            let state_ptr = Box::into_raw(state_box);
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+            }
+            handle.hwnd.store(hwnd.0 as usize, Ordering::Release);
+            let _guard = ModalWindowGuard {
                 hwnd,
-                DWMWA_USE_IMMERSIVE_DARK_MODE,
-                (&raw const dark_mode).cast(),
-                std::mem::size_of::<BOOL>() as u32,
-            );
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_CAPTION_COLOR,
-                (&raw const caption_color).cast(),
-                std::mem::size_of::<COLORREF>() as u32,
-            );
-        }
+                state_ptr,
+                handle: handle.clone(),
+            };
 
-        let controller_slot: Rc<RefCell<Option<ICoreWebView2Controller>>> =
-            Rc::new(RefCell::new(None));
-        let tokens_slot: Rc<RefCell<EventTokens>> = Rc::new(RefCell::new(EventTokens::default()));
-        let state_box = Box::new(WindowState {
-            controller: Rc::clone(&controller_slot),
-            tokens: Rc::clone(&tokens_slot),
-            destroyed: Cell::new(false),
-        });
-        let state_ptr = Box::into_raw(state_box);
-        unsafe {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
-        }
-        handle.hwnd.store(hwnd.0 as usize, Ordering::Release);
-        let _guard = ModalWindowGuard {
-            hwnd,
-            state_ptr,
-            handle: handle.clone(),
+            let outcome = Arc::new(Mutex::new(CaptchaWindowOutcome::ClosedByUser));
+
+            let init_ok = init_webview_controller(
+                hwnd,
+                url,
+                data_dir,
+                &profile_dir,
+                &controller_slot,
+                &tokens_slot,
+                &outcome,
+                &browser_pid,
+            );
+            if !init_ok {
+                CaptchaWindowOutcome::Unavailable
+            } else if handle.is_cancelled() {
+                CaptchaWindowOutcome::Cancelled
+            } else {
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                    let _ = windows::Win32::Graphics::Gdi::UpdateWindow(hwnd);
+                }
+
+                let mut msg = MSG::default();
+                while !unsafe { &*state_ptr }.destroyed.get() {
+                    if handle.is_cancelled() {
+                        break;
+                    }
+                    while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                        if msg.message == windows::Win32::UI::WindowsAndMessaging::WM_QUIT {
+                            unsafe { &*state_ptr }.destroyed.set(true);
+                            break;
+                        }
+                        unsafe {
+                            let _ = TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
+                        }
+                    }
+                    if unsafe { &*state_ptr }.destroyed.get() || handle.is_cancelled() {
+                        break;
+                    }
+                    let _ = unsafe {
+                        MsgWaitForMultipleObjects(None, false, WAIT_POLL_MS, QS_ALLINPUT)
+                    };
+                }
+
+                if handle.is_cancelled() {
+                    CaptchaWindowOutcome::Cancelled
+                } else {
+                    outcome.lock().unwrap_or_else(|e| e.into_inner()).clone()
+                }
+            }
         };
 
-        let outcome = Arc::new(Mutex::new(CaptchaWindowOutcome::ClosedByUser));
-
-        let init_ok = init_webview_controller(
-            hwnd,
-            url,
-            data_dir,
-            &profile_dir,
-            &controller_slot,
-            &tokens_slot,
-            &outcome,
-        );
-        if !init_ok {
-            return CaptchaWindowOutcome::Unavailable;
-        }
-        if handle.is_cancelled() {
-            return CaptchaWindowOutcome::Cancelled;
-        }
-
-        unsafe {
-            let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = windows::Win32::Graphics::Gdi::UpdateWindow(hwnd);
-        }
-
-        let mut msg = MSG::default();
-        while !unsafe { &*state_ptr }.destroyed.get() {
-            if handle.is_cancelled() {
-                break;
-            }
-            while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
-                if msg.message == windows::Win32::UI::WindowsAndMessaging::WM_QUIT {
-                    unsafe { &*state_ptr }.destroyed.set(true);
-                    break;
-                }
+        // Wait for msedgewebview2.exe to release profile locks after COM/HWND teardown.
+        let pid = browser_pid.get();
+        if pid != 0 {
+            use windows::Win32::Foundation::CloseHandle;
+            use windows::Win32::System::Threading::{
+                OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+            };
+            if let Ok(proc_h) = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
                 unsafe {
-                    let _ = TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
+                    let _ = WaitForSingleObject(proc_h, 2_000);
+                    let _ = CloseHandle(proc_h);
                 }
             }
-            if unsafe { &*state_ptr }.destroyed.get() || handle.is_cancelled() {
-                break;
-            }
-            let _ = unsafe { MsgWaitForMultipleObjects(None, false, WAIT_POLL_MS, QS_ALLINPUT) };
         }
-
-        if handle.is_cancelled() {
-            return CaptchaWindowOutcome::Cancelled;
-        }
-        outcome.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        let _ = fs::remove_dir_all(&profile_dir);
+        golive_core::settings::trim_process_memory();
+        modal_outcome
     }
 
     fn create_controller(
@@ -942,6 +968,7 @@ mod win_impl {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn init_webview_controller(
         hwnd: HWND,
         url: &str,
@@ -950,6 +977,7 @@ mod win_impl {
         controller_slot: &Rc<RefCell<Option<ICoreWebView2Controller>>>,
         tokens_slot: &Rc<RefCell<EventTokens>>,
         outcome: &Arc<Mutex<CaptchaWindowOutcome>>,
+        browser_pid: &Cell<u32>,
     ) -> bool {
         use std::sync::mpsc;
 
@@ -1019,6 +1047,10 @@ mod win_impl {
             }
             return false;
         };
+        let mut pid = 0u32;
+        if unsafe { webview.BrowserProcessId(&mut pid) }.is_ok() {
+            browser_pid.set(pid);
+        }
         harden_settings(&webview);
 
         let outcome_cb = Arc::clone(outcome);

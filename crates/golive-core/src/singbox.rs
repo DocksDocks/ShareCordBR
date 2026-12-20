@@ -213,14 +213,18 @@ fn hash_file_pipelined(file: &mut File) -> io::Result<[u8; 32]> {
     let _ = empty_tx.send(vec![0u8; VERIFY_BUF_BYTES]);
     let _ = empty_tx.send(vec![0u8; VERIFY_BUF_BYTES]);
 
-    let hasher_handle = thread::spawn(move || {
-        let mut hasher = FastSha256::new();
-        while let Ok((buf, n)) = full_rx.recv() {
-            hasher.update(&buf[..n]);
-            let _ = empty_tx.send(buf);
-        }
-        hasher.finalize()
-    });
+    let hasher_handle = thread::Builder::new()
+        .name("sha256-hash".into())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let mut hasher = FastSha256::new();
+            while let Ok((buf, n)) = full_rx.recv() {
+                hasher.update(&buf[..n]);
+                let _ = empty_tx.send(buf);
+            }
+            hasher.finalize()
+        })
+        .map_err(|e| io::Error::other(format!("hash worker spawn failed: {e}")))?;
 
     let mut read_err: Option<io::Error> = None;
     while let Ok(mut buf) = empty_rx.recv() {
@@ -800,8 +804,8 @@ fn build_config_struct<'a>(
             strict_route: false,
             dns_mode: "disabled",
             stack: "mixed",
-            udp_timeout: "5m",
-            udp_nat_max: 2048,
+            udp_timeout: "90s",
+            udp_nat_max: 512,
             udp_mapping: "endpoint_independent",
             udp_filtering: "endpoint_independent",
             route_address,
@@ -811,9 +815,9 @@ fn build_config_struct<'a>(
             tag: "wg-out",
             system: false,
             mtu,
-            workers: 2,
-            udp_timeout: "5m",
-            udp_nat_max: 2048,
+            workers: 1,
+            udp_timeout: "90s",
+            udp_nat_max: 512,
             address: &wg.interface.addresses,
             private_key: &wg.interface.private_key,
             peers: [WireGuardPeerSer {
@@ -981,8 +985,8 @@ pub fn serialize_wg_probe_config_bytes(
             system: false,
             mtu,
             workers: 1,
-            udp_timeout: "2m",
-            udp_nat_max: 2048,
+            udp_timeout: "30s",
+            udp_nat_max: 64,
             address: &wg.interface.addresses,
             private_key: &wg.interface.private_key,
             peers: [WireGuardPeerSer {
@@ -1274,8 +1278,8 @@ mod tests {
                     )
                     .unwrap();
                     let cfg: Value = serde_json::from_slice(&bytes).unwrap();
-                    assert_eq!(cfg["endpoints"][0]["workers"], 2);
-                    assert_eq!(cfg["endpoints"][0]["udp_nat_max"], 2048);
+                    assert_eq!(cfg["endpoints"][0]["workers"], 1);
+                    assert_eq!(cfg["endpoints"][0]["udp_nat_max"], 512);
                     assert_eq!(
                         cfg["endpoints"][0]["peers"][0]["persistent_keepalive_interval"],
                         25

@@ -207,7 +207,7 @@ mod inner {
                 .map_err(|e| format!("Falha ao criar arquivo temporario do sing-box: {e}"))?;
             let _ = out_file.set_len(expected_size);
             let mut writer = BufWriter::with_capacity(EXTRACT_BUF_BYTES, out_file);
-            let mut decoder = zstd::stream::read::Decoder::new(SINGBOX_ZSTD)
+            let mut decoder = zstd::stream::read::Decoder::with_buffer(SINGBOX_ZSTD)
                 .map_err(|e| format!("Falha ao iniciar descompressao zstd do sing-box: {e}"))?;
             let mut hasher = FastSha256::new();
             let mut buf = vec![0u8; EXTRACT_BUF_BYTES];
@@ -248,6 +248,7 @@ mod inner {
                 write_file_atomic(&manifest_path, SINGBOX_MANIFEST)?;
                 let stamp = write_stamp(&bin_dir, &exe_path, &expected_sha_lower);
                 ensure_license(&license_path);
+                golive_core::settings::trim_process_memory();
                 return Ok(stamp);
             }
             return Err(format!("Falha ao instalar sing-box.exe: {rename_err}"));
@@ -255,6 +256,7 @@ mod inner {
         write_file_atomic(&manifest_path, SINGBOX_MANIFEST)?;
         let stamp = write_stamp(&bin_dir, &exe_path, &expected_sha_lower);
         ensure_license(&license_path);
+        golive_core::settings::trim_process_memory();
         Ok(stamp)
     }
 }

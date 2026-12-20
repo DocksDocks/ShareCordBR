@@ -24,10 +24,7 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "4ce0eb7800e05c5a57cb0
     "native-file-dialog",
     "text-full",
     "cpu-boot",
-    "partial-damage",
-    "retained-paint",
     "text-edit",
-    "uber-shaders",
 ] }
 serde = { version = "1", default-features = false }
 serde_json = "1"

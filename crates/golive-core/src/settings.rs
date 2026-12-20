@@ -5,11 +5,179 @@ use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static LAST_TRIM_MS: AtomicU64 = AtomicU64::new(0);
+static IN_BACKGROUND_MODE: AtomicBool = AtomicBool::new(false);
+
+fn trim_epoch_ms() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+fn try_claim_trim_slot(last_ms: &AtomicU64, now_ms: u64, min_gap_ms: u64) -> bool {
+    let stamp = now_ms.saturating_add(1);
+    loop {
+        let prev = last_ms.load(Ordering::Acquire);
+        if prev != 0 {
+            let prev_ms = prev - 1;
+            if now_ms.saturating_sub(prev_ms) < min_gap_ms {
+                return false;
+            }
+        }
+        if last_ms
+            .compare_exchange_weak(prev, stamp, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return true;
+        }
+    }
+}
+
+/// Compacts the process default heap and trims excess working-set pages back to the OS.
+/// Best-effort; safe to call from background threads after cold extraction, idle rest, or close.
+pub fn trim_process_memory() {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Memory::{
+            GetProcessHeap, HeapCompact, SetProcessWorkingSetSizeEx,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        let heap = GetProcessHeap();
+        if !heap.is_null() {
+            let _ = HeapCompact(heap, 0);
+        }
+        let _ = SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, 0);
+    }
+}
+
+/// Atomically claims the process-wide trim cooldown slot without spawning a thread when throttled.
+pub fn try_claim_trim_cooldown(min_gap: Duration) -> bool {
+    let min_gap_ms = min_gap.as_millis() as u64;
+    try_claim_trim_slot(&LAST_TRIM_MS, trim_epoch_ms(), min_gap_ms)
+}
+
+/// Calls [`trim_process_memory`] at most once per `min_gap` across the process.
+pub fn trim_process_memory_throttled(min_gap: Duration) -> bool {
+    if !try_claim_trim_cooldown(min_gap) {
+        return false;
+    }
+    trim_process_memory();
+    true
+}
+
+/// One-shot working-set trim for a child process handle (e.g. `sing-box.exe` right after startup).
+///
+/// # Safety
+/// `raw_handle` must be null or a valid open Windows process handle.
+pub unsafe fn trim_process_handle_working_set(raw_handle: *mut core::ffi::c_void) {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Memory::SetProcessWorkingSetSizeEx;
+        if !raw_handle.is_null() {
+            let _ = SetProcessWorkingSetSizeEx(raw_handle, usize::MAX, usize::MAX, 0);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = raw_handle;
+    }
+}
+
+/// Toggles Windows 11 EcoQoS and low memory priority while hidden in the tray.
+/// Never lowers the process scheduling class (`IDLE_PRIORITY_CLASS` is avoided).
+pub fn set_process_background_mode(background: bool) {
+    IN_BACKGROUND_MODE.store(background, Ordering::Release);
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcess, MEMORY_PRIORITY_INFORMATION, MEMORY_PRIORITY_LOW,
+            MEMORY_PRIORITY_NORMAL, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
+            ProcessMemoryPriority, ProcessPowerThrottling, SetProcessInformation,
+        };
+
+        let proc_h = GetCurrentProcess();
+        let mem_prio = MEMORY_PRIORITY_INFORMATION {
+            MemoryPriority: if background {
+                MEMORY_PRIORITY_LOW
+            } else {
+                MEMORY_PRIORITY_NORMAL
+            },
+        };
+        let _ = SetProcessInformation(
+            proc_h,
+            ProcessMemoryPriority,
+            (&raw const mem_prio).cast(),
+            core::mem::size_of::<MEMORY_PRIORITY_INFORMATION>() as u32,
+        );
+
+        let exec_state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask: if background {
+                PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+            } else {
+                0
+            },
+        };
+        let _ = SetProcessInformation(
+            proc_h,
+            ProcessPowerThrottling,
+            (&raw const exec_state).cast(),
+            core::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        );
+
+        // Separate best-effort call: IGNORE_TIMER_RESOLUTION is Windows 11 22H2+ only.
+        let timer_state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+            StateMask: if background {
+                PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+            } else {
+                0
+            },
+        };
+        let _ = SetProcessInformation(
+            proc_h,
+            ProcessPowerThrottling,
+            (&raw const timer_state).cast(),
+            core::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        );
+    }
+}
+
+/// RAII guard preventing child processes spawned from tray from inheriting EcoQoS / low memory priority.
+pub struct NormalPrioritySpawnGuard {
+    restore_background: bool,
+}
+
+impl Drop for NormalPrioritySpawnGuard {
+    fn drop(&mut self) {
+        if self.restore_background {
+            set_process_background_mode(true);
+        }
+    }
+}
+
+pub fn enter_normal_priority_for_spawn() -> NormalPrioritySpawnGuard {
+    if IN_BACKGROUND_MODE.load(Ordering::Acquire) {
+        set_process_background_mode(false);
+        NormalPrioritySpawnGuard {
+            restore_background: true,
+        }
+    } else {
+        NormalPrioritySpawnGuard {
+            restore_background: false,
+        }
+    }
+}
 
 /// Returns a PID- and sequence-scoped temporary sibling path to prevent concurrent collisions.
 pub fn unique_temp_path(dest: &Path) -> PathBuf {
@@ -276,5 +444,33 @@ mod tests {
             b"{\"ok\":true}"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trim_slot_enforces_cooldown_and_allows_zero_gap() {
+        let slot = AtomicU64::new(0);
+        assert!(try_claim_trim_slot(&slot, 0, 30_000));
+        assert!(!try_claim_trim_slot(&slot, 0, 30_000));
+        assert!(!try_claim_trim_slot(&slot, 29_999, 30_000));
+        assert!(try_claim_trim_slot(&slot, 30_000, 30_000));
+        assert!(try_claim_trim_slot(&slot, 30_000, 0));
+    }
+
+    #[test]
+    fn normal_priority_spawn_guard_restores_background_flag() {
+        set_process_background_mode(false);
+        {
+            let guard = enter_normal_priority_for_spawn();
+            assert!(!guard.restore_background);
+            assert!(!IN_BACKGROUND_MODE.load(Ordering::Acquire));
+        }
+        set_process_background_mode(true);
+        {
+            let guard = enter_normal_priority_for_spawn();
+            assert!(guard.restore_background);
+            assert!(!IN_BACKGROUND_MODE.load(Ordering::Acquire));
+        }
+        assert!(IN_BACKGROUND_MODE.load(Ordering::Acquire));
+        set_process_background_mode(false);
     }
 }

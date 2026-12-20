@@ -99,7 +99,7 @@ const T_ROW: TextStyle = TextStyle::new(13.0, 520.0);
 const T_BTN: TextStyle = TextStyle::new(13.5, 600.0);
 const T_LABEL: TextStyle = TextStyle::new(12.0, 520.0);
 const T_CAPTION: TextStyle = TextStyle::new(11.5, 450.0);
-const T_MONO: TextStyle = TextStyle::new(11.5, 480.0).family(Family::SystemMono);
+const T_MONO: TextStyle = TextStyle::new(11.5, 480.0).family(Family::Mono);
 
 pub struct ProtonModalState {
     pub fallback_mode: bool,
@@ -538,6 +538,23 @@ impl AppState {
 
     pub fn is_proton_fallback_open(&self) -> bool {
         self.proton_modal.as_ref().is_some_and(|m| m.fallback_mode)
+    }
+
+    pub fn trim_idle_memory(&mut self) {
+        if !self.show_notice && !self.status_message.is_empty() {
+            self.status_message.clear();
+            self.status_message.shrink_to_fit();
+        }
+        if !self.busy && !self.busy_stage.is_empty() {
+            self.busy_stage.clear();
+            self.busy_stage.shrink_to_fit();
+        }
+        if self.download_confs.is_empty() && self.download_confs.capacity() > 0 {
+            self.download_confs.shrink_to_fit();
+        }
+        if self.cached_download_chips.is_empty() && self.cached_download_chips.capacity() > 0 {
+            self.cached_download_chips.shrink_to_fit();
+        }
     }
 
     pub fn bump_settings_card_rev(&mut self) {
@@ -1095,7 +1112,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         root = root.child(render_proton_modal(s, pm, p));
     }
     if s.show_license_modal {
-        root = root.child(render_license_modal(p, dark, scale));
+        root = root.child(render_license_modal(p));
     }
 
     root
@@ -2140,7 +2157,10 @@ fn render_settings_modal(s: &AppState, p: Palette) -> El {
         .focusable(true)
         .hover(p.hover)
         .press(p.press)
-        .on_press(|s: &mut AppState| s.show_settings_modal = false)
+        .on_press(|s: &mut AppState, tx: &mut Tx| {
+            s.show_settings_modal = false;
+            tx.request_cold_trim();
+        })
         .child(close_icon("close-icon-settings", p.text_secondary));
 
     let custom_name = s
@@ -2291,7 +2311,10 @@ fn render_settings_modal(s: &AppState, p: Palette) -> El {
         .key("settings-dialog")
         .role("dialog")
         .label("Configurações")
-        .modal_tx(true, |s: &mut AppState, _| s.show_settings_modal = false)
+        .modal_tx(true, |s: &mut AppState, tx| {
+            s.show_settings_modal = false;
+            tx.request_cold_trim();
+        })
         .w(440.0)
         .padding(16.0)
         .gap(9.0)
@@ -2896,7 +2919,10 @@ fn render_update_modal(s: &AppState, p: Palette) -> El {
         .focusable(can_close)
         .hover(if can_close { p.hover } else { p.well })
         .press(if can_close { p.press } else { p.well })
-        .on_press(|s: &mut AppState| close_update_modal(s))
+        .on_press(|s: &mut AppState, tx: &mut Tx| {
+            close_update_modal(s);
+            tx.request_cold_trim();
+        })
         .child(close_icon("close-icon-update", p.text_secondary));
 
     let version_line = format!("ShareCordBR {} → {}", app_display_version(), info.version);
@@ -2938,7 +2964,10 @@ fn render_update_modal(s: &AppState, p: Palette) -> El {
         .key("update-dialog")
         .role("dialog")
         .label("Atualização disponível")
-        .modal_tx(can_close, |s: &mut AppState, _| close_update_modal(s))
+        .modal_tx(can_close, |s: &mut AppState, tx| {
+            close_update_modal(s);
+            tx.request_cold_trim();
+        })
         .w(420.0)
         .padding(20.0)
         .gap(12.0)
@@ -3264,14 +3293,20 @@ fn render_proton_modal(s: &AppState, pm: &ProtonModalState, p: Palette) -> El {
         .focusable(true)
         .hover(p.hover)
         .press(p.press)
-        .on_press(|s: &mut AppState| s.close_proton_modal())
+        .on_press(|s: &mut AppState, tx: &mut Tx| {
+            s.close_proton_modal();
+            tx.request_cold_trim();
+        })
         .child(close_icon("close-icon-proton", p.text_secondary));
 
     let mut dialog = col()
         .key("proton-dialog")
         .role("dialog")
         .label(title)
-        .modal_tx(true, |s: &mut AppState, _| s.close_proton_modal())
+        .modal_tx(true, |s: &mut AppState, tx| {
+            s.close_proton_modal();
+            tx.request_cold_trim();
+        })
         .w(430.0)
         .padding(20.0)
         .gap(12.0)
@@ -3846,72 +3881,76 @@ fn render_drop_overlay(p: Palette) -> El {
         )
 }
 
-fn render_license_modal(p: Palette, dark: bool, scale: f32) -> El {
-    memo("license-modal", (dark, scale.to_bits()), || {
-        let close_btn = compact_button(
-            "btn-close-license",
-            "Fechar",
-            BtnTone::Accent,
-            p,
-            true,
-            |s, _| s.show_license_modal = false,
-        );
+fn render_license_modal(p: Palette) -> El {
+    let close_btn = compact_button(
+        "btn-close-license",
+        "Fechar",
+        BtnTone::Accent,
+        p,
+        true,
+        |s, tx| {
+            s.show_license_modal = false;
+            tx.request_cold_trim();
+        },
+    );
 
-        let dialog = col()
-            .key("license-dialog")
-            .role("dialog")
-            .label("Licença MIT")
-            .modal_tx(true, |s: &mut AppState, _| s.show_license_modal = false)
-            .w(450.0)
-            .h(440.0)
-            .padding(16.0)
-            .gap(10.0)
-            .radius(14.0)
-            .continuous_corners()
-            .fill(p.surface)
-            .border(p.hair, p.border_strong)
-            .shadow(8.0, 24.0, p.shadow)
-            .child(
-                row()
-                    .key("license-header")
-                    .w_full()
-                    .center_y()
-                    .justify_between()
-                    .child(text_static("Licença MIT").font(T_BRAND).color(p.text))
-                    .child(close_btn),
-            )
-            .child(hairline("license-div-1", p))
-            .child(
-                col()
-                    .key("license-scroll")
-                    .w_full()
-                    .grow(1.0)
-                    .scroll(ScrollSpec::default())
-                    .gap(10.0)
-                    .child(
-                        text_static(LICENSE_TEXT)
-                            .font(T_MONO)
-                            .color(p.text_secondary)
-                            .w_full()
-                            .wrap(),
-                    )
-                    .child(hairline("license-div-2", p))
-                    .child(
-                        text_static(
-                            "O binário externo runtime/sing-box.exe segue a licença GPL-3.0-or-later (veja runtime/SINGBOX_LICENSE e THIRD_PARTY_NOTICES.md).",
-                        )
-                        .font(T_CAPTION)
-                        .color(p.text_muted)
+    let dialog = col()
+        .key("license-dialog")
+        .role("dialog")
+        .label("Licença MIT")
+        .modal_tx(true, |s: &mut AppState, tx| {
+            s.show_license_modal = false;
+            tx.request_cold_trim();
+        })
+        .w(450.0)
+        .h(440.0)
+        .padding(16.0)
+        .gap(10.0)
+        .radius(14.0)
+        .continuous_corners()
+        .fill(p.surface)
+        .border(p.hair, p.border_strong)
+        .shadow(8.0, 24.0, p.shadow)
+        .child(
+            row()
+                .key("license-header")
+                .w_full()
+                .center_y()
+                .justify_between()
+                .child(text_static("Licença MIT").font(T_BRAND).color(p.text))
+                .child(close_btn),
+        )
+        .child(hairline("license-div-1", p))
+        .child(
+            col()
+                .key("license-scroll")
+                .w_full()
+                .grow(1.0)
+                .scroll(ScrollSpec::default())
+                .gap(10.0)
+                .child(
+                    text_static(LICENSE_TEXT)
+                        .font(T_MONO)
+                        .color(p.text_secondary)
                         .w_full()
                         .wrap(),
-                    ),
-            );
+                )
+                .child(hairline("license-div-2", p))
+                .child(
+                    text_static(
+                        "O binário externo runtime/sing-box.exe segue a licença GPL-3.0-or-later (veja runtime/SINGBOX_LICENSE e THIRD_PARTY_NOTICES.md).",
+                    )
+                    .font(T_CAPTION)
+                    .color(p.text_muted)
+                    .w_full()
+                    .wrap(),
+                ),
+        );
 
-        el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .fill(Color::BLACK.alpha(0.58))
-            .center()
-            .child(dialog)
-    })
+    el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(Color::BLACK.alpha(0.58))
+        .center()
+        .child(dialog)
 }
 
 fn open_conf_picker(tx: &mut Tx) {
@@ -3964,24 +4003,22 @@ pub fn refresh_peer_rtt_async(s: &mut AppState) {
     }
     s.peer_rtt_inflight = Some(endpoint_display.clone());
 
-    let spawned = std::thread::Builder::new()
-        .name("probe-peer-rtt".into())
-        .spawn(move || {
-            let rtt = probe_endpoint_rtt_ms(&host, port);
-            handle.update_if(move |s: &mut AppState, _| {
-                if s.peer_rtt_gen == rtt_gen && s.peer_rtt_endpoint == endpoint_display {
-                    s.peer_rtt_inflight = None;
-                    let changed = s.peer_rtt_ms != rtt;
-                    s.peer_rtt_ms = rtt;
-                    if changed {
-                        s.recompute_hero_location();
-                    }
-                    changed && s.is_tunnel_active()
-                } else {
-                    false
+    let spawned = spawn_guarded("probe-peer-rtt", move || {
+        let rtt = probe_endpoint_rtt_ms(&host, port);
+        handle.update_if(move |s: &mut AppState, _| {
+            if s.peer_rtt_gen == rtt_gen && s.peer_rtt_endpoint == endpoint_display {
+                s.peer_rtt_inflight = None;
+                let changed = s.peer_rtt_ms != rtt;
+                s.peer_rtt_ms = rtt;
+                if changed {
+                    s.recompute_hero_location();
                 }
-            });
+                changed && s.is_tunnel_active()
+            } else {
+                false
+            }
         });
+    });
     if spawned.is_err() {
         s.peer_rtt_inflight = None;
     }
@@ -4000,6 +4037,10 @@ fn import_selected_conf(s: &mut AppState, src: PathBuf) {
             s.settings.active_profile_path = Some(dest);
             s.persist_settings();
             s.wg_summary = Some(sum);
+            s.download_confs.clear();
+            s.download_confs.shrink_to_fit();
+            s.cached_download_chips.clear();
+            s.cached_download_chips.shrink_to_fit();
             if endpoint_changed {
                 s.peer_rtt_gen = s.peer_rtt_gen.wrapping_add(1);
                 s.peer_rtt_inflight = None;
@@ -4061,6 +4102,7 @@ fn launch_captcha_window(s: &mut AppState, tx: &mut Tx, url: &str) {
     let cap_handle = s.captcha_handle.clone();
     let spawn_res = std::thread::Builder::new()
         .name("proton-captcha".into())
+        .stack_size(512 * 1024)
         .spawn(move || {
             let outcome =
                 crate::captcha_webview::run_captcha_webview(&url_owned, &data_dir, &cap_handle);
@@ -4217,6 +4259,10 @@ fn handle_proton_profile_result(
             s.settings.active_profile_path = Some(generated.profile_path);
             s.persist_settings();
             s.wg_summary = Some(generated.summary);
+            s.download_confs.clear();
+            s.download_confs.shrink_to_fit();
+            s.cached_download_chips.clear();
+            s.cached_download_chips.shrink_to_fit();
             s.peer_rtt_gen = s.peer_rtt_gen.wrapping_add(1);
             s.peer_rtt_inflight = None;
             if let (Some(rtt), Some(sum)) = (generated.measured_rtt_ms, s.wg_summary.as_ref()) {
@@ -4425,6 +4471,7 @@ pub fn toggle_tunnel_async(s: &mut AppState) {
         let h_stage = handle.clone();
         let spawned = std::thread::Builder::new()
             .name("tunnel-op".into())
+            .stack_size(256 * 1024)
             .spawn(move || {
                 let outcome = catch_unwind(AssertUnwindSafe(|| {
                     let (res, stopped_exes) = std::thread::scope(|scope| {
@@ -4508,6 +4555,7 @@ pub fn toggle_tunnel_async(s: &mut AppState) {
         connect_started.store(true, Ordering::Release);
         let spawned = std::thread::Builder::new()
             .name("tunnel-op".into())
+            .stack_size(256 * 1024)
             .spawn(move || {
                 let h_stage = handle.clone();
                 let cancel_stage = Arc::clone(&cancel);
@@ -4565,6 +4613,7 @@ pub fn toggle_tunnel_async(s: &mut AppState) {
                                 let cp = custom_phoenix.clone();
                                 if let Ok(jh) = std::thread::Builder::new()
                                     .name("discord-stop-overlap".into())
+                                    .stack_size(256 * 1024)
                                     .spawn(move || {
                                         let Some(local) =
                                             std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
@@ -5313,5 +5362,67 @@ mod tests {
         assert!(rt.state.show_notice);
         assert!(!rt.state.status_is_error);
         assert!(rt.state.status_message.contains("versão mais recente"));
+    }
+
+    #[test]
+    fn trim_idle_memory_reclaims_hidden_buffers_and_preserves_visible_state() {
+        let mut s = AppState::for_scene("ready");
+        s.show_notice = false;
+        s.status_message = "x".repeat(256);
+        s.busy = false;
+        s.busy_stage = "y".repeat(128);
+        s.download_confs.reserve(8);
+        s.cached_download_chips.reserve(8);
+        s.trim_idle_memory();
+        assert!(s.status_message.is_empty());
+        assert_eq!(s.status_message.capacity(), 0);
+        assert!(s.busy_stage.is_empty());
+        assert_eq!(s.busy_stage.capacity(), 0);
+        assert_eq!(s.download_confs.capacity(), 0);
+        assert_eq!(s.cached_download_chips.capacity(), 0);
+
+        s.show_notice = true;
+        s.status_message = "aviso ativo".into();
+        s.busy = true;
+        s.busy_stage = "Conectando…".into();
+        s.trim_idle_memory();
+        assert_eq!(s.status_message, "aviso ativo");
+        assert_eq!(s.busy_stage, "Conectando…");
+    }
+
+    #[test]
+    fn cpu_only_app_config_renders_all_core_scenes_in_headless() {
+        rune::ensure_el_hooks();
+        let env = Env {
+            system_dark: true,
+            scale: 1.5,
+        };
+        let mut rt = rune::App::new(rune::AppSpec::new(
+            "ShareCordBR",
+            (500.0, 610.0),
+            || AppState::for_scene("ready"),
+            view,
+        ))
+        .cpu_first(rune::CpuFirst::Only)
+        .release_gpu_when_closed()
+        .release_gpu_when_minimized(Duration::from_secs(5))
+        .gpu_memory_policy(rune::GpuMemoryPolicy::Manual {
+            block_size: (4 * 1024 * 1024)..(4 * 1024 * 1024),
+        })
+        .frame_latency(1)
+        .rest_after(Duration::from_secs(5))
+        .headless_runtime((500.0, 610.0), env);
+        for scene in [
+            "idle",
+            "ready",
+            "active-phoenix",
+            "active-split",
+            "settings",
+            "proton-login",
+        ] {
+            rt.state = AppState::for_scene(scene);
+            rt.frame(0.0);
+            rt.frame(1.0 / 60.0);
+        }
     }
 }

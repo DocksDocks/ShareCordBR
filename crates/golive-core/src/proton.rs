@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 #[cfg(windows)]
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use zeroize::{Zeroize, Zeroizing};
@@ -1043,8 +1043,66 @@ impl<'de> Deserialize<'de> for ZeroCopyStr<'de> {
     }
 }
 
+#[derive(Deserialize)]
+enum PhysicalField {
+    #[serde(rename = "EntryIP")]
+    EntryIp,
+    #[serde(rename = "Status")]
+    Status,
+    #[serde(rename = "X25519PublicKey")]
+    X25519PublicKey,
+    #[serde(rename = "EntryPerProtocol")]
+    EntryPerProtocol,
+    #[serde(other)]
+    Ignore,
+}
+
+#[derive(Deserialize)]
+enum LogicalField {
+    #[serde(rename = "Name")]
+    Name,
+    #[serde(rename = "ExitCountry")]
+    ExitCountry,
+    #[serde(rename = "City")]
+    City,
+    #[serde(rename = "Tier")]
+    Tier,
+    #[serde(rename = "Features")]
+    Features,
+    #[serde(rename = "Status")]
+    Status,
+    #[serde(rename = "Score")]
+    Score,
+    #[serde(rename = "Load")]
+    Load,
+    #[serde(rename = "Location", alias = "ExitLocation")]
+    Location,
+    #[serde(rename = "EntryLocation")]
+    EntryLocation,
+    #[serde(rename = "Servers")]
+    Servers,
+    #[serde(other)]
+    Ignore,
+}
+
+#[derive(Deserialize)]
+enum RootField {
+    #[serde(rename = "Code")]
+    Code,
+    #[serde(rename = "Error")]
+    Error,
+    #[serde(rename = "Details")]
+    Details,
+    #[serde(rename = "LogicalServers")]
+    LogicalServers,
+    #[serde(other)]
+    Ignore,
+}
+
 struct StreamedFreeLogicals {
     code: i64,
+    error: String,
+    details: Option<Value>,
     servers: Vec<ProtonServer>,
 }
 
@@ -1112,16 +1170,16 @@ impl<'de> DeserializeSeed<'de> for PhysSeed {
                     status: 0,
                     pubkey: None,
                 };
-                while let Some(k) = map.next_key::<ZeroCopyStr<'de>>()? {
-                    match k.0.as_ref() {
-                        "EntryIP" => {
+                while let Some(k) = map.next_key::<PhysicalField>()? {
+                    match k {
+                        PhysicalField::EntryIp => {
                             p.entry_ip = map.next_value::<Option<ZeroCopyStr<'de>>>()?.map(|z| z.0)
                         }
-                        "Status" => p.status = map.next_value::<i64>().unwrap_or(0),
-                        "X25519PublicKey" => {
+                        PhysicalField::Status => p.status = map.next_value::<i64>().unwrap_or(0),
+                        PhysicalField::X25519PublicKey => {
                             p.pubkey = map.next_value::<Option<ZeroCopyStr<'de>>>()?.map(|z| z.0)
                         }
-                        "EntryPerProtocol" => {
+                        PhysicalField::EntryPerProtocol => {
                             let ep: Option<EntryPerProtocol> = map.next_value().unwrap_or(None);
                             if let Some(e) = ep {
                                 let ip = e.wireguard_udp.ipv4.trim();
@@ -1130,7 +1188,7 @@ impl<'de> DeserializeSeed<'de> for PhysSeed {
                                 }
                             }
                         }
-                        _ => {
+                        PhysicalField::Ignore => {
                             let _ = map.next_value::<IgnoredAny>()?;
                         }
                     }
@@ -1205,33 +1263,39 @@ impl<'de> DeserializeSeed<'de> for LogicalServerSeed {
                             })
                     };
 
-                while let Some(k) = map.next_key::<ZeroCopyStr<'de>>()? {
-                    match k.0.as_ref() {
-                        "Name" => name = map.next_value::<Option<ZeroCopyStr<'de>>>()?.map(|z| z.0),
-                        "ExitCountry" => {
+                while let Some(k) = map.next_key::<LogicalField>()? {
+                    match k {
+                        LogicalField::Name => {
+                            name = map.next_value::<Option<ZeroCopyStr<'de>>>()?.map(|z| z.0)
+                        }
+                        LogicalField::ExitCountry => {
                             country = map.next_value::<Option<ZeroCopyStr<'de>>>()?.map(|z| z.0)
                         }
-                        "City" => city = map.next_value::<Option<ZeroCopyStr<'de>>>()?.map(|z| z.0),
-                        "Tier" => tier = Some(map.next_value::<i64>().unwrap_or(-1)),
-                        "Features" => features = Some(map.next_value::<i64>().unwrap_or(0)),
-                        "Status" => status = Some(map.next_value::<i64>().unwrap_or(0)),
-                        "Score" => score = map.next_value::<f64>().unwrap_or(9999.0),
-                        "Load" => load = map.next_value::<i32>().unwrap_or(0),
-                        "Location" | "ExitLocation" => {
+                        LogicalField::City => {
+                            city = map.next_value::<Option<ZeroCopyStr<'de>>>()?.map(|z| z.0)
+                        }
+                        LogicalField::Tier => tier = Some(map.next_value::<i64>().unwrap_or(-1)),
+                        LogicalField::Features => {
+                            features = Some(map.next_value::<i64>().unwrap_or(0))
+                        }
+                        LogicalField::Status => status = Some(map.next_value::<i64>().unwrap_or(0)),
+                        LogicalField::Score => score = map.next_value::<f64>().unwrap_or(9999.0),
+                        LogicalField::Load => load = map.next_value::<i32>().unwrap_or(0),
+                        LogicalField::Location => {
                             location = map.next_value::<Option<ProtonLocation>>().unwrap_or(None);
                         }
-                        "EntryLocation" => {
+                        LogicalField::EntryLocation => {
                             entry_location =
                                 map.next_value::<Option<ProtonLocation>>().unwrap_or(None);
                         }
-                        "Servers" => {
+                        LogicalField::Servers => {
                             if is_disqualified(tier, status, country.as_ref(), features) {
                                 let _ = map.next_value::<IgnoredAny>()?;
                             } else {
                                 physical = map.next_value_seed(FirstValidPhysical)?;
                             }
                         }
-                        _ => {
+                        LogicalField::Ignore => {
                             let _ = map.next_value::<IgnoredAny>()?;
                         }
                     }
@@ -1301,35 +1365,65 @@ impl<'de> DeserializeSeed<'de> for FreeLogicalsVecSeed {
     }
 }
 
-fn parse_streamed_free_logicals(raw: &[u8]) -> Option<StreamedFreeLogicals> {
-    struct RootV;
-    impl<'de> Visitor<'de> for RootV {
-        type Value = StreamedFreeLogicals;
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("Proton logicals response")
-        }
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-            let mut code = 0i64;
-            let mut servers = Vec::new();
-            while let Some(k) = map.next_key::<ZeroCopyStr<'de>>()? {
-                match k.0.as_ref() {
-                    "Code" => code = map.next_value::<i64>().unwrap_or(0),
-                    "LogicalServers" => servers = map.next_value_seed(FreeLogicalsVecSeed)?,
-                    _ => {
+struct LogicalsRootVisitor;
+impl<'de> Visitor<'de> for LogicalsRootVisitor {
+    type Value = StreamedFreeLogicals;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Proton logicals response")
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut code = 0i64;
+        let mut error = String::new();
+        let mut details: Option<Value> = None;
+        let mut servers = Vec::new();
+        while let Some(k) = map.next_key::<RootField>()? {
+            match k {
+                RootField::Code => code = map.next_value::<i64>().unwrap_or(0),
+                RootField::Error => {
+                    error = map.next_value::<Option<String>>()?.unwrap_or_default();
+                }
+                RootField::Details => {
+                    if code != 0 && code != PROTON_CODE_OK && code != PROTON_CODE_MULTI {
+                        details = map.next_value::<Option<Value>>().unwrap_or(None);
+                    } else {
                         let _ = map.next_value::<IgnoredAny>()?;
                     }
                 }
+                RootField::LogicalServers => {
+                    servers = map.next_value_seed(FreeLogicalsVecSeed)?;
+                }
+                RootField::Ignore => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
             }
-            Ok(StreamedFreeLogicals { code, servers })
         }
+        Ok(StreamedFreeLogicals {
+            code,
+            error,
+            details,
+            servers,
+        })
     }
+}
+
+fn parse_streamed_free_logicals_reader<R: std::io::Read>(
+    reader: R,
+) -> Option<StreamedFreeLogicals> {
     use serde::Deserializer as _;
-    let mut de = serde_json::Deserializer::from_slice(raw);
-    let mut parsed = de.deserialize_map(RootV).ok()?;
+    let mut de = serde_json::Deserializer::from_reader(reader);
+    let mut parsed = de.deserialize_map(LogicalsRootVisitor).ok()?;
+    if parsed.code == 0 || parsed.code == PROTON_CODE_OK || parsed.code == PROTON_CODE_MULTI {
+        sort_free_servers(&mut parsed.servers);
+    }
+    Some(parsed)
+}
+
+#[cfg(test)]
+fn parse_streamed_free_logicals(raw: &[u8]) -> Option<StreamedFreeLogicals> {
+    let parsed = parse_streamed_free_logicals_reader(std::io::Cursor::new(raw))?;
     if parsed.code != 0 && parsed.code != PROTON_CODE_OK && parsed.code != PROTON_CODE_MULTI {
         return None;
     }
-    sort_free_servers(&mut parsed.servers);
     Some(parsed)
 }
 
@@ -1922,6 +2016,23 @@ fn reset_shared_proton_pool(app_ver: &str) {
     }
 }
 
+/// Drops the cached Proton WinHTTP session/connection handles to reclaim TLS & socket buffers.
+pub fn release_proton_http_pool() {
+    #[cfg(windows)]
+    if let Some(lock) = PROTON_HTTP_POOL.get() {
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pool = None;
+    }
+}
+
+struct ProtonPoolReleaseGuard;
+impl Drop for ProtonPoolReleaseGuard {
+    fn drop(&mut self) {
+        release_proton_http_pool();
+        crate::settings::trim_process_memory();
+    }
+}
+
 #[derive(Clone)]
 struct ProtonClient {
     app_ver: String,
@@ -2008,34 +2119,21 @@ impl ProtonClient {
                 .as_deref()
                 .filter(|s| !s.is_empty() && !s.contains(['\r', '\n']))
                 .map(|s| format!("If-Modified-Since: {s}\r\n"));
-            let (raw_opt, new_last_mod) = http_json_request_raw(
-                &self.app_ver,
-                "GET",
-                PROTON_LOGICALS_PATH,
-                None,
-                Some(session),
-                None,
-                extra_hdr.as_deref(),
-            )?;
-            if raw_opt.is_none() {
+            let (parsed_opt, new_last_mod) =
+                http_stream_free_logicals(&self.app_ver, session, extra_hdr.as_deref())?;
+            let Some(parsed) = parsed_opt else {
                 let mut guard = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(c) = guard.as_mut() {
                     c.fetched_at = Instant::now();
                     return Ok(c.servers.clone());
                 }
-            }
-            let raw = raw_opt.ok_or_else(|| {
-                ProtonRequestError::Auth(ProtonAuthError::FallbackSuggested {
-                    is_captcha: false,
-                    reason: "Resposta vazia de servidores Proton.".into(),
-                })
-            })?;
-            let parsed = parse_streamed_free_logicals(&raw).ok_or_else(|| {
-                ProtonRequestError::Auth(ProtonAuthError::FallbackSuggested {
-                    is_captcha: false,
-                    reason: "Falha ao ler lista de servidores do Proton.".into(),
-                })
-            })?;
+                return Err(ProtonRequestError::Auth(
+                    ProtonAuthError::FallbackSuggested {
+                        is_captcha: false,
+                        reason: "Resposta vazia de servidores Proton.".into(),
+                    },
+                ));
+            };
             if !parsed.servers.is_empty() {
                 let mut guard = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
                 *guard = Some(CachedLogicals {
@@ -2075,6 +2173,7 @@ pub fn prewarm_proton_session_async() {
         }
         let _ = thread::Builder::new()
             .name("proton-prewarm".into())
+            .stack_size(256 * 1024)
             .spawn(|| {
                 let client = ProtonClient::new(DEFAULT_PROTON_APP_VER);
                 if let Ok(s) = client.request_typed::<UnauthSessionResponse>(
@@ -2113,31 +2212,31 @@ fn take_prewarmed_unauth(app_ver: &str) -> Option<(String, String)> {
     }
 }
 
-struct LogoutJob {
-    app_ver: String,
-    uid: Zeroizing<String>,
-    token: Zeroizing<String>,
-}
-
-static LOGOUT_TX: OnceLock<mpsc::SyncSender<LogoutJob>> = OnceLock::new();
-
 fn enqueue_logout(app_ver: String, uid: Zeroizing<String>, token: Zeroizing<String>) {
-    let tx = LOGOUT_TX.get_or_init(|| {
-        let (tx, rx) = mpsc::sync_channel::<LogoutJob>(8);
-        let _ = thread::Builder::new()
-            .name("proton-logout-worker".into())
-            .spawn(move || {
-                while let Ok(job) = rx.recv() {
-                    let _ = http_json_logout(&job.app_ver, &job.uid, &job.token);
+    use std::sync::atomic::AtomicUsize;
+    const MAX_CONCURRENT_LOGOUTS: usize = 4;
+    static ACTIVE_LOGOUTS: AtomicUsize = AtomicUsize::new(0);
+
+    if ACTIVE_LOGOUTS.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_LOGOUTS {
+        ACTIVE_LOGOUTS.fetch_sub(1, Ordering::AcqRel);
+        return;
+    }
+    let spawned = thread::Builder::new()
+        .name("proton-logout".into())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            struct DecGuard;
+            impl Drop for DecGuard {
+                fn drop(&mut self) {
+                    ACTIVE_LOGOUTS.fetch_sub(1, Ordering::AcqRel);
                 }
-            });
-        tx
-    });
-    let _ = tx.try_send(LogoutJob {
-        app_ver,
-        uid,
-        token,
-    });
+            }
+            let _dec = DecGuard;
+            let _ = http_json_logout(&app_ver, &uid, &token);
+        });
+    if spawned.is_err() {
+        ACTIVE_LOGOUTS.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 struct SessionLogoutGuard {
@@ -2438,8 +2537,15 @@ pub fn clear_saved_proton_session(data_dir: &Path) {
             && let Ok(mut file) = fs::OpenOptions::new().write(true).open(&path)
         {
             use std::io::Write as _;
-            let zeros = vec![0u8; len];
-            let _ = file.write_all(&zeros);
+            let zeros = [0u8; 4096];
+            let mut remaining = len;
+            while remaining > 0 {
+                let chunk = remaining.min(zeros.len());
+                if file.write_all(&zeros[..chunk]).is_err() {
+                    break;
+                }
+                remaining -= chunk;
+            }
             let _ = file.sync_data();
         }
     }
@@ -2447,6 +2553,7 @@ pub fn clear_saved_proton_session(data_dir: &Path) {
 }
 
 pub fn logout_saved_proton_session(data_dir: &Path) {
+    let _release_pool = ProtonPoolReleaseGuard;
     let loaded = load_proton_session_dpapi(data_dir);
     clear_saved_proton_session(data_dir);
     if let Some(session) = loaded {
@@ -2499,6 +2606,7 @@ pub fn login_and_generate_profile_with_options(
     data_dir: &Path,
     remember_session: bool,
 ) -> Result<ProtonGeneratedProfile, ProtonAuthError> {
+    let _release_pool = ProtonPoolReleaseGuard;
     if let Some(ps) = pending_session {
         let needs_2fa = ps.needs_2fa_upgrade;
         let client = ProtonClient::new(&ps.app_ver);
@@ -2609,6 +2717,7 @@ pub fn login_and_generate_profile_with_options(
 pub fn refresh_saved_proton_profile(
     data_dir: &Path,
 ) -> Result<ProtonGeneratedProfile, ProtonAuthError> {
+    let _release_pool = ProtonPoolReleaseGuard;
     if PROTON_REFRESH_INFLIGHT.swap(true, Ordering::AcqRel) {
         return Err(ProtonAuthError::InvalidInput(
             "Atualização do servidor Proton já está em andamento…".into(),
@@ -3617,6 +3726,15 @@ fn send_on_connection(
         None
     };
 
+    if matches!(status_code, 204 | 304) {
+        return Ok(HttpResponse {
+            status: status_code,
+            body: Vec::new(),
+            etag,
+            last_modified,
+        });
+    }
+
     // Pre-reserve from Content-Length header when present (compressed size is a safe lower bound).
     let mut content_len: u32 = 0;
     let mut cl_len = std::mem::size_of::<u32>() as u32;
@@ -3632,15 +3750,14 @@ fn send_on_connection(
         )
     } != 0;
     let initial_cap = if has_cl {
-        (content_len as usize).min(max_resp_bytes).max(4096)
+        (content_len as usize).min(max_resp_bytes).max(1024)
     } else {
-        4096
+        2048
     };
 
-    // Direct-to-Vec reads (0 scratch buffer copies) with hard total deadline.
+    // Direct-to-Vec reads with stepped chunk growth so small JSON replies don't realloc to 64 KiB.
     let mut raw_resp: Vec<u8> = Vec::with_capacity(initial_cap);
     let total_deadline = Instant::now() + total_budget;
-    const CHUNK: usize = 64 * 1024;
     loop {
         if Instant::now() >= total_deadline {
             return Err(HttpError {
@@ -3648,10 +3765,17 @@ fn send_on_connection(
                 message: "Tempo esgotado lendo resposta do servidor.".into(),
             });
         }
+        let step = if raw_resp.is_empty() && !has_cl {
+            4096
+        } else if raw_resp.len() < 16 * 1024 {
+            16 * 1024
+        } else {
+            64 * 1024
+        };
         let room = max_resp_bytes
             .saturating_add(1)
             .saturating_sub(raw_resp.len())
-            .min(CHUNK);
+            .min(step);
         if room == 0 {
             return Err(HttpError {
                 win32_code: 0,
@@ -3788,6 +3912,357 @@ fn http_json_logout(_app_ver: &str, _uid: &str, _token: &str) -> Result<(), Stri
 
 #[cfg(windows)]
 type RawHttpJsonResult = Result<(Option<Zeroizing<Vec<u8>>>, Option<String>), ProtonRequestError>;
+
+#[cfg(windows)]
+struct WinHttpReader {
+    h_req: *mut core::ffi::c_void,
+    deadline: Instant,
+    bytes_read: usize,
+    max_bytes: usize,
+    last_err: Option<HttpError>,
+}
+
+#[cfg(windows)]
+impl std::io::Read for WinHttpReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use windows_sys::Win32::Foundation::GetLastError;
+        use windows_sys::Win32::Networking::WinHttp::WinHttpReadData;
+
+        if Instant::now() >= self.deadline {
+            self.last_err = Some(HttpError {
+                win32_code: 12002,
+                message: "Tempo esgotado lendo resposta do servidor.".into(),
+            });
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "winhttp deadline exceeded",
+            ));
+        }
+        let room = self
+            .max_bytes
+            .saturating_add(1)
+            .saturating_sub(self.bytes_read)
+            .min(buf.len());
+        if room == 0 {
+            self.last_err = Some(HttpError {
+                win32_code: 0,
+                message: "Resposta HTTP excedeu o limite permitido.".into(),
+            });
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "winhttp response too large",
+            ));
+        }
+        let mut read_bytes: u32 = 0;
+        let ok = unsafe {
+            WinHttpReadData(
+                self.h_req,
+                buf.as_mut_ptr().cast(),
+                room as u32,
+                &mut read_bytes,
+            )
+        };
+        if ok == 0 {
+            self.last_err = Some(HttpError {
+                win32_code: unsafe { GetLastError() },
+                message: "Falha lendo dados HTTP.".into(),
+            });
+            return Err(std::io::Error::other("winhttp read failed"));
+        }
+        let n = read_bytes as usize;
+        self.bytes_read = self.bytes_read.saturating_add(n);
+        if self.bytes_read > self.max_bytes {
+            self.last_err = Some(HttpError {
+                win32_code: 0,
+                message: "Resposta HTTP excedeu o limite permitido.".into(),
+            });
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "winhttp response too large",
+            ));
+        }
+        Ok(n)
+    }
+}
+
+#[cfg(windows)]
+fn classify_proton_api_error(
+    status_code: u32,
+    code: i64,
+    api_error: &str,
+    details: Option<&Value>,
+    path: &str,
+    session: Option<(&str, &str)>,
+) -> ProtonRequestError {
+    if code == PROTON_CODE_CAPTCHA {
+        if let Some(d) = details
+            && let Some(verification) = parse_human_verification(d, ProtonHvStage::PreAuth)
+        {
+            return ProtonRequestError::Auth(ProtonAuthError::HumanVerificationRequired {
+                verification: Box::new(verification),
+                pending_session: None,
+            });
+        }
+        return ProtonRequestError::Auth(classify_proton_code(code, api_error));
+    }
+    if code == PROTON_CODE_INVALID_HV {
+        return ProtonRequestError::Auth(ProtonAuthError::HumanVerificationIncomplete {
+            message: "Verificação ainda não concluída ou expirada. Resolva o CAPTCHA na janela do Proton e clique em Continuar."
+                .into(),
+            pending_session: None,
+        });
+    }
+    let classified = classify_proton_code(code, api_error);
+    if matches!(code, PROTON_CODE_OLD_VERSION | PROTON_CODE_OLD_VERSION2) {
+        return ProtonRequestError::AppVersionRetired(classified);
+    }
+    if session.is_some()
+        && (status_code == 401
+            || code == 401
+            || (path == "/auth/v4/refresh"
+                && (status_code == 400 || status_code == 422 || code == PROTON_CODE_TWO_PASSWORD)))
+    {
+        return ProtonRequestError::Unauthorized(classified);
+    }
+    ProtonRequestError::Auth(classified)
+}
+
+#[cfg(windows)]
+fn http_stream_free_logicals(
+    app_ver: &str,
+    session: (&str, &str),
+    extra_headers: Option<&str>,
+) -> Result<(Option<StreamedFreeLogicals>, Option<String>), ProtonRequestError> {
+    use std::io::{BufReader, Read as _};
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::Networking::WinHttp::{
+        WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+        WinHttpCloseHandle, WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReceiveResponse,
+        WinHttpSendRequest,
+    };
+
+    const ERROR_WINHTTP_CONNECTION_ERROR: u32 = 12030;
+    const ERROR_WINHTTP_INVALID_SERVER_RESPONSE: u32 = 12152;
+    const MAX_LOGICALS_BYTES: usize = 8 * 1024 * 1024;
+    const MAX_ERR_BYTES: usize = 64 * 1024;
+
+    struct ReqGuard(*mut core::ffi::c_void);
+    impl Drop for ReqGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    WinHttpCloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    let transport_err = |detail: String| {
+        ProtonRequestError::Transport(ProtonAuthError::FallbackSuggested {
+            is_captcha: false,
+            reason: detail,
+        })
+    };
+    let net_err = |detail: String| {
+        ProtonRequestError::Auth(ProtonAuthError::FallbackSuggested {
+            is_captcha: false,
+            reason: detail,
+        })
+    };
+
+    let (x_pm_appversion, _) = format_app_headers(app_ver);
+    let mut headers = Zeroizing::new(String::with_capacity(384));
+    let _ = write!(
+        &mut headers,
+        "Accept: application/json\r\nx-pm-appversion: {x_pm_appversion}\r\nx-pm-apiversion: {PROTON_API_VERSION}\r\nx-pm-locale: {PROTON_LOCALE}\r\nAuthorization: Bearer {}\r\nx-pm-uid: {}\r\n",
+        session.1, session.0
+    );
+    if let Some(extra) = extra_headers {
+        headers.push_str(extra);
+    }
+
+    let method_w = to_wide_z("GET");
+    let path_w = to_wide_z(PROTON_LOGICALS_PATH);
+    let total_budget = Duration::from_millis((PROTON_TIMEOUTS.receive_ms as u64).max(15_000));
+
+    let mut last_http_err: Option<HttpError> = None;
+    for attempt in 0..2 {
+        let (pool, reused) = match get_shared_proton_pool(app_ver) {
+            Ok(pair) => pair,
+            Err(e) => {
+                last_http_err = Some(e);
+                break;
+            }
+        };
+        let h_req = unsafe {
+            WinHttpOpenRequest(
+                pool.h_connect,
+                method_w.as_ptr(),
+                path_w.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                WINHTTP_FLAG_SECURE,
+            )
+        };
+        if h_req.is_null() {
+            last_http_err = Some(HttpError {
+                win32_code: unsafe { GetLastError() },
+                message: "Falha ao abrir requisição HTTPS.".into(),
+            });
+            break;
+        }
+        let _g_req = ReqGuard(h_req);
+
+        let mut headers_w = Zeroizing::new(to_wide_z(&headers));
+        let sent = unsafe {
+            WinHttpSendRequest(
+                h_req,
+                headers_w.as_ptr(),
+                u32::MAX,
+                std::ptr::null(),
+                0,
+                0,
+                0,
+            )
+        };
+        headers_w.zeroize();
+        if sent == 0 {
+            let err = HttpError {
+                win32_code: unsafe { GetLastError() },
+                message: "Falha ao enviar dados (verifique sua internet).".into(),
+            };
+            let retry = attempt == 0
+                && reused
+                && matches!(
+                    err.win32_code,
+                    ERROR_WINHTTP_CONNECTION_ERROR | ERROR_WINHTTP_INVALID_SERVER_RESPONSE
+                );
+            last_http_err = Some(err);
+            if retry {
+                reset_shared_proton_pool(app_ver);
+                continue;
+            }
+            break;
+        }
+
+        if unsafe { WinHttpReceiveResponse(h_req, std::ptr::null_mut()) } == 0 {
+            let err = HttpError {
+                win32_code: unsafe { GetLastError() },
+                message: "Tempo esgotado aguardando resposta do servidor.".into(),
+            };
+            let retry = attempt == 0
+                && reused
+                && matches!(
+                    err.win32_code,
+                    ERROR_WINHTTP_CONNECTION_ERROR | ERROR_WINHTTP_INVALID_SERVER_RESPONSE
+                );
+            last_http_err = Some(err);
+            if retry {
+                reset_shared_proton_pool(app_ver);
+                continue;
+            }
+            break;
+        }
+
+        let mut status_code: u32 = 0;
+        let mut status_len = std::mem::size_of::<u32>() as u32;
+        let mut header_idx: u32 = 0;
+        unsafe {
+            WinHttpQueryHeaders(
+                h_req,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                std::ptr::null(),
+                (&raw mut status_code).cast(),
+                &mut status_len,
+                &mut header_idx,
+            );
+        }
+        let last_mod = query_custom_header(h_req, "Last-Modified");
+        if status_code == 304 {
+            return Ok((None, last_mod));
+        }
+
+        if status_code == 200 {
+            let mut reader = WinHttpReader {
+                h_req,
+                deadline: Instant::now() + total_budget,
+                bytes_read: 0,
+                max_bytes: MAX_LOGICALS_BYTES,
+                last_err: None,
+            };
+            let mut buf_reader = BufReader::with_capacity(16 * 1024, &mut reader);
+            let parsed_opt = parse_streamed_free_logicals_reader(&mut buf_reader);
+            drop(buf_reader);
+            if let Some(err) = reader.last_err {
+                let retry = attempt == 0
+                    && reused
+                    && matches!(
+                        err.win32_code,
+                        ERROR_WINHTTP_CONNECTION_ERROR | ERROR_WINHTTP_INVALID_SERVER_RESPONSE
+                    );
+                last_http_err = Some(err);
+                if retry {
+                    reset_shared_proton_pool(app_ver);
+                    continue;
+                }
+                break;
+            }
+            let parsed = parsed_opt
+                .ok_or_else(|| net_err("Falha ao ler lista de servidores do Proton.".into()))?;
+            if parsed.code != 0 && parsed.code != PROTON_CODE_OK && parsed.code != PROTON_CODE_MULTI
+            {
+                return Err(classify_proton_api_error(
+                    status_code,
+                    parsed.code,
+                    &parsed.error,
+                    parsed.details.as_ref(),
+                    PROTON_LOGICALS_PATH,
+                    Some(session),
+                ));
+            }
+            return Ok((Some(parsed), last_mod));
+        }
+
+        // Non-200 / non-304: read bounded 64 KiB body for structured Proton error classification.
+        let mut reader = WinHttpReader {
+            h_req,
+            deadline: Instant::now() + total_budget,
+            bytes_read: 0,
+            max_bytes: MAX_ERR_BYTES,
+            last_err: None,
+        };
+        let mut err_body = Vec::with_capacity(1024);
+        let _ = reader.read_to_end(&mut err_body);
+        if let Ok(env) = serde_json::from_slice::<ProtonStatusEnvelope>(&err_body)
+            && env.code != 0
+            && env.code != PROTON_CODE_OK
+            && env.code != PROTON_CODE_MULTI
+        {
+            return Err(classify_proton_api_error(
+                status_code,
+                env.code,
+                &env.error,
+                Some(&env.details),
+                PROTON_LOGICALS_PATH,
+                Some(session),
+            ));
+        }
+        let err = net_err(format!(
+            "Proton respondeu HTTP {status_code}. Tente baixar o .conf pelo navegador."
+        ));
+        if status_code == 401 {
+            return Err(ProtonRequestError::Unauthorized(err.into_auth_error()));
+        }
+        return Err(err);
+    }
+
+    headers.zeroize();
+    let msg = last_http_err
+        .map(|e| e.message)
+        .unwrap_or_else(|| "Falha de rede ao buscar servidores Proton.".into());
+    Err(transport_err(msg))
+}
 
 #[cfg(windows)]
 fn http_json_request_raw(

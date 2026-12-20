@@ -577,10 +577,134 @@ fn entry_exe_name(sz_exe_file: &[u16]) -> String {
 }
 
 #[cfg(windows)]
-fn nt_list_processes() -> Option<Vec<(u32, u32, String)>> {
+fn utf16_eq_ascii_ci(units: &[u16], target: &str) -> bool {
+    let bytes = target.as_bytes();
+    if units.len() != bytes.len() {
+        return false;
+    }
+    units
+        .iter()
+        .zip(bytes.iter())
+        .all(|(&u, &b)| u <= 0x7F && (u as u8).eq_ignore_ascii_case(&b))
+}
+
+#[cfg(windows)]
+fn is_discord_process_name_utf16(units: &[u16], custom_exe_name: Option<&str>) -> bool {
+    const TARGETS: &[&str] = &[
+        "discord.exe",
+        "discordptb.exe",
+        "discordcanary.exe",
+        "discorddevelopment.exe",
+        "discord_media.exe",
+        "discordsystemhelper.exe",
+        "update.exe",
+        "updater_bootstrap.exe",
+        "updater_launcher.exe",
+    ];
+    TARGETS.iter().any(|t| utf16_eq_ascii_ci(units, t))
+        || custom_exe_name.is_some_and(|c| {
+            if c.is_ascii() {
+                utf16_eq_ascii_ci(units, c)
+            } else {
+                String::from_utf16_lossy(units).eq_ignore_ascii_case(c)
+            }
+        })
+}
+
+#[cfg(windows)]
+fn nt_query_process_buf(mut f: impl FnMut(&[u8])) -> bool {
     use core::ffi::c_void;
     use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct UnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: *mut u16,
+    }
+
+    type NtQueryFn = unsafe extern "system" fn(u32, *mut c_void, u32, *mut u32) -> i32;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(lpmodulename: *const u16) -> *mut c_void;
+        fn GetProcAddress(hmodule: *mut c_void, lpprocname: *const u8) -> *mut c_void;
+    }
+
+    static FN: OnceLock<Option<NtQueryFn>> = OnceLock::new();
+    let Some(nt_query) = *FN.get_or_init(|| {
+        let name_w: [u16; 10] = [
+            b'n' as u16,
+            b't' as u16,
+            b'd' as u16,
+            b'l' as u16,
+            b'l' as u16,
+            b'.' as u16,
+            b'd' as u16,
+            b'l' as u16,
+            b'l' as u16,
+            0,
+        ];
+        let hmod = unsafe { GetModuleHandleW(name_w.as_ptr()) };
+        if hmod.is_null() {
+            return None;
+        }
+        let proc = unsafe { GetProcAddress(hmod, c"NtQuerySystemInformation".as_ptr().cast()) };
+        if proc.is_null() {
+            return None;
+        }
+        Some(unsafe { core::mem::transmute::<*mut c_void, NtQueryFn>(proc) })
+    }) else {
+        return false;
+    };
+
+    const SYSTEM_PROCESS_INFORMATION: u32 = 5;
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
+    const MIN_CAP: usize = 128 * 1024;
+    const MAX_CACHED_CAP: usize = 4 * 1024 * 1024;
+    static LAST_PROC_BUF_CAP: AtomicUsize = AtomicUsize::new(256 * 1024);
+
+    let mut cap = LAST_PROC_BUF_CAP
+        .load(Ordering::Acquire)
+        .clamp(MIN_CAP, MAX_CACHED_CAP);
+    let mut buf: Vec<u8> = Vec::new();
+    for _ in 0..6 {
+        buf.resize(cap, 0);
+        let mut needed: u32 = 0;
+        let status = unsafe {
+            nt_query(
+                SYSTEM_PROCESS_INFORMATION,
+                buf.as_mut_ptr() as *mut c_void,
+                buf.len() as u32,
+                &mut needed,
+            )
+        };
+        if status >= 0 {
+            let next_hint = (needed as usize)
+                .saturating_add(32 * 1024)
+                .clamp(MIN_CAP, MAX_CACHED_CAP);
+            LAST_PROC_BUF_CAP.store(next_hint, Ordering::Release);
+            let _ = core::mem::size_of::<UnicodeString>();
+            f(&buf);
+            return true;
+        }
+        if status != STATUS_INFO_LENGTH_MISMATCH {
+            return false;
+        }
+        cap = (needed as usize)
+            .max(cap.saturating_mul(2))
+            .saturating_add(64 * 1024);
+        if cap > 16 * 1024 * 1024 {
+            return false;
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+fn nt_list_processes() -> Option<Vec<(u32, u32, String)>> {
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct UnicodeString {
@@ -606,96 +730,93 @@ fn nt_list_processes() -> Option<Vec<(u32, u32, String)>> {
         inherited_from_unique_process_id: usize,
     }
 
-    type NtQueryFn = unsafe extern "system" fn(u32, *mut c_void, u32, *mut u32) -> i32;
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetModuleHandleW(lpmodulename: *const u16) -> *mut c_void;
-        fn GetProcAddress(hmodule: *mut c_void, lpprocname: *const u8) -> *mut c_void;
-    }
-
-    static FN: OnceLock<Option<NtQueryFn>> = OnceLock::new();
-    let nt_query = (*FN.get_or_init(|| {
-        let name_w: [u16; 10] = [
-            b'n' as u16,
-            b't' as u16,
-            b'd' as u16,
-            b'l' as u16,
-            b'l' as u16,
-            b'.' as u16,
-            b'd' as u16,
-            b'l' as u16,
-            b'l' as u16,
-            0,
-        ];
-        let hmod = unsafe { GetModuleHandleW(name_w.as_ptr()) };
-        if hmod.is_null() {
-            return None;
-        }
-        let proc = unsafe { GetProcAddress(hmod, c"NtQuerySystemInformation".as_ptr().cast()) };
-        if proc.is_null() {
-            return None;
-        }
-        Some(unsafe { core::mem::transmute::<*mut c_void, NtQueryFn>(proc) })
-    }))?;
-
-    const SYSTEM_PROCESS_INFORMATION: u32 = 5;
-    const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
-
-    let mut cap = 256 * 1024usize;
-    let mut buf: Vec<u8> = Vec::new();
-    for _ in 0..6 {
-        buf.resize(cap, 0);
-        let mut needed: u32 = 0;
-        let status = unsafe {
-            nt_query(
-                SYSTEM_PROCESS_INFORMATION,
-                buf.as_mut_ptr() as *mut c_void,
-                buf.len() as u32,
-                &mut needed,
-            )
-        };
-        if status >= 0 {
-            let mut out = Vec::with_capacity(256);
-            let mut offset = 0usize;
-            while offset + core::mem::size_of::<SystemProcessInfoHeader>() <= buf.len() {
-                let info =
-                    unsafe { &*(buf.as_ptr().add(offset) as *const SystemProcessInfoHeader) };
-                let pid = info.unique_process_id as u32;
-                let ppid = info.inherited_from_unique_process_id as u32;
-                if pid > 4 {
-                    let name = if !info.image_name.buffer.is_null() && info.image_name.length > 0 {
-                        let units = (info.image_name.length / 2) as usize;
-                        let slice =
-                            unsafe { core::slice::from_raw_parts(info.image_name.buffer, units) };
-                        String::from_utf16_lossy(slice)
-                    } else {
-                        String::new()
-                    };
-                    out.push((pid, ppid, name));
-                }
-                if info.next_entry_offset == 0 {
-                    break;
-                }
-                let next = offset.saturating_add(info.next_entry_offset as usize);
-                if next <= offset || next >= buf.len() {
-                    break;
-                }
-                offset = next;
+    let mut out = Vec::with_capacity(64);
+    let ok = nt_query_process_buf(|buf| {
+        let mut offset = 0usize;
+        while offset + core::mem::size_of::<SystemProcessInfoHeader>() <= buf.len() {
+            let info = unsafe { &*(buf.as_ptr().add(offset) as *const SystemProcessInfoHeader) };
+            let pid = info.unique_process_id as u32;
+            let ppid = info.inherited_from_unique_process_id as u32;
+            if pid > 4 {
+                let name = if !info.image_name.buffer.is_null() && info.image_name.length > 0 {
+                    let units = (info.image_name.length / 2) as usize;
+                    let slice =
+                        unsafe { core::slice::from_raw_parts(info.image_name.buffer, units) };
+                    String::from_utf16_lossy(slice)
+                } else {
+                    String::new()
+                };
+                out.push((pid, ppid, name));
             }
-            return Some(out);
+            if info.next_entry_offset == 0 {
+                break;
+            }
+            let next = offset.saturating_add(info.next_entry_offset as usize);
+            if next <= offset || next >= buf.len() {
+                break;
+            }
+            offset = next;
         }
-        if status != STATUS_INFO_LENGTH_MISMATCH {
-            return None;
-        }
-        cap = (needed as usize)
-            .max(cap.saturating_mul(2))
-            .saturating_add(64 * 1024);
-        if cap > 16 * 1024 * 1024 {
-            return None;
-        }
+    });
+    ok.then_some(out)
+}
+
+#[cfg(windows)]
+fn nt_list_filtered_pids(custom_exe_name: Option<&str>, filter_names: bool) -> Option<Vec<u32>> {
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct UnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: *mut u16,
     }
-    None
+
+    #[repr(C)]
+    struct SystemProcessInfoHeader {
+        next_entry_offset: u32,
+        number_of_threads: u32,
+        working_set_private_size: i64,
+        hard_fault_count: u32,
+        number_of_threads_high_watermark: u32,
+        cycle_time: u64,
+        create_time: i64,
+        user_time: i64,
+        kernel_time: i64,
+        image_name: UnicodeString,
+        base_priority: i32,
+        unique_process_id: usize,
+        inherited_from_unique_process_id: usize,
+    }
+
+    let mut out = Vec::with_capacity(if filter_names { 32 } else { 256 });
+    let ok = nt_query_process_buf(|buf| {
+        let mut offset = 0usize;
+        while offset + core::mem::size_of::<SystemProcessInfoHeader>() <= buf.len() {
+            let info = unsafe { &*(buf.as_ptr().add(offset) as *const SystemProcessInfoHeader) };
+            let pid = info.unique_process_id as u32;
+            if pid > 4 {
+                if !filter_names {
+                    out.push(pid);
+                } else if !info.image_name.buffer.is_null() && info.image_name.length > 0 {
+                    let units = (info.image_name.length / 2) as usize;
+                    let slice =
+                        unsafe { core::slice::from_raw_parts(info.image_name.buffer, units) };
+                    if is_discord_process_name_utf16(slice, custom_exe_name) {
+                        out.push(pid);
+                    }
+                }
+            }
+            if info.next_entry_offset == 0 {
+                break;
+            }
+            let next = offset.saturating_add(info.next_entry_offset as usize);
+            if next <= offset || next >= buf.len() {
+                break;
+            }
+            offset = next;
+        }
+    });
+    ok.then_some(out)
 }
 
 #[cfg(windows)]
@@ -746,35 +867,18 @@ fn enumerate_process_paths_filtered(
         OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     };
 
-    let procs = list_processes();
-    let mut matched_pids = BTreeSet::new();
-    if filter_names {
-        for (pid, _, name) in &procs {
-            if is_discord_process_name(name, custom_exe_name) {
-                matched_pids.insert(*pid);
-            }
-        }
-        // Include transitive children whose parent is a matched Discord process (same name filter).
-        let mut added = true;
-        while added {
-            added = false;
-            for (pid, ppid, name) in &procs {
-                if !matched_pids.contains(pid)
-                    && matched_pids.contains(ppid)
-                    && is_discord_process_name(name, custom_exe_name)
-                {
-                    matched_pids.insert(*pid);
-                    added = true;
-                }
-            }
-        }
-    }
+    let pids = nt_list_filtered_pids(custom_exe_name, filter_names).unwrap_or_else(|| {
+        let procs = toolhelp_list_processes();
+        procs
+            .into_iter()
+            .filter_map(|(pid, _, name)| {
+                (!filter_names || is_discord_process_name(&name, custom_exe_name)).then_some(pid)
+            })
+            .collect()
+    });
 
     let mut out = Vec::new();
-    for (pid, _, _) in procs {
-        if filter_names && !matched_pids.contains(&pid) {
-            continue;
-        }
+    for pid in pids {
         let proc_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         if !proc_handle.is_null() {
             let mut buf = [0u16; 1024];
@@ -1088,6 +1192,7 @@ pub fn relaunch_executables(exes: &[PathBuf]) {
 
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     const DETACHED_PROCESS: u32 = 0x0000_0008;
+    let _spawn_guard = crate::settings::enter_normal_priority_for_spawn();
 
     let mut shell_fallback: Vec<PathBuf> = Vec::new();
     for raw_exe in exes {

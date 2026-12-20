@@ -957,6 +957,9 @@ pub fn discover_confs_in_limited(dir: &Path, limit: usize) -> Vec<PathBuf> {
         candidates.push((modified, entry.path()));
     }
     candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+    if candidates.is_empty() {
+        return Vec::new();
+    }
 
     let mut found = Vec::with_capacity(limit.min(candidates.len()));
     let mut scratch = Zeroizing::new(Vec::with_capacity(4096));
@@ -1004,6 +1007,9 @@ pub fn find_newest_valid_conf_in(dir: &Path, since_unix_ms: u64) -> Option<PathB
     }
 
     candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+    if candidates.is_empty() {
+        return None;
+    }
     let mut scratch = Zeroizing::new(Vec::with_capacity(4096));
     candidates
         .into_iter()

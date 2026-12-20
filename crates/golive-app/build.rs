@@ -33,7 +33,7 @@ fn embed_singbox_runtime() {
     let cached_zstd = singbox_dir.join("sing-box.exe.zst");
     let cached_manifest = singbox_dir.join(".zstd-manifest.json");
     let manifest_bytes = fs::read(&singbox_manifest).expect("read singbox-manifest.json");
-    let expected_stamp = [b"zstd-22-v3\n".as_slice(), manifest_bytes.as_slice()].concat();
+    let expected_stamp = [b"zstd-22-w22-v4\n".as_slice(), manifest_bytes.as_slice()].concat();
 
     let link_or_copy = |src: &std::path::Path, dst: &std::path::Path| -> io::Result<()> {
         if dst.exists() {
@@ -50,12 +50,17 @@ fn embed_singbox_runtime() {
     } else {
         let tmp_zstd = singbox_dir.join(format!("sing-box-{}.exe.zst.tmp", std::process::id()));
         let compress_to = |dest: &std::path::Path| -> io::Result<()> {
-            let mut reader = BufReader::with_capacity(512 * 1024, File::open(&singbox_exe)?);
+            let in_file = File::open(&singbox_exe)?;
+            let src_len = in_file.metadata()?.len();
+            let mut reader = BufReader::with_capacity(512 * 1024, in_file);
             let out_file = File::create(dest)?;
             let mut encoder = zstd::stream::write::Encoder::new(
                 BufWriter::with_capacity(512 * 1024, out_file),
                 22,
             )?;
+            encoder.set_pledged_src_size(Some(src_len))?;
+            // Cap windowLog at 22 (4 MiB) instead of level 22's default 27 (128 MiB).
+            encoder.window_log(22)?;
             io::copy(&mut reader, &mut encoder)?;
             let mut writer = encoder.finish()?;
             writer.flush()
@@ -101,9 +106,22 @@ fn main() {
         }
         if std::env::var_os("CARGO_CFG_TARGET_ENV").as_deref() == Some("msvc".as_ref()) {
             println!("cargo:rustc-link-arg-bin=sharecord-br=delayimp.lib");
-            println!("cargo:rustc-link-arg-bin=sharecord-br=/DELAYLOAD:winhttp.dll");
-            println!("cargo:rustc-link-arg-bin=sharecord-br=/DELAYLOAD:crypt32.dll");
-            println!("cargo:rustc-link-arg-bin=sharecord-br=/DELAYLOAD:uiautomationcore.dll");
+            for dll in [
+                "winhttp.dll",
+                "crypt32.dll",
+                "uiautomationcore.dll",
+                "shell32.dll",
+                "ole32.dll",
+                "oleaut32.dll",
+                "combase.dll",
+                "dwmapi.dll",
+                "uxtheme.dll",
+                "imm32.dll",
+                "shlwapi.dll",
+                "iphlpapi.dll",
+            ] {
+                println!("cargo:rustc-link-arg-bin=sharecord-br=/DELAYLOAD:{dll}");
+            }
             println!("cargo:rustc-link-arg-bin=sharecord-br=/IGNORE:4199");
         }
     }

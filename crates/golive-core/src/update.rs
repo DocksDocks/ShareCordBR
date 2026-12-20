@@ -446,7 +446,14 @@ fn check_latest_update_impl(
         &crate::proton::FAST_HTTP_TIMEOUTS,
         256 * 1024,
         true,
-    )?;
+    );
+    let resp = match resp {
+        Ok(r) => r,
+        Err(e) => {
+            crate::settings::trim_process_memory();
+            return Err(e);
+        }
+    };
 
     if resp.status == 304 {
         let updated_cache = UpdateCache {
@@ -455,10 +462,12 @@ fn check_latest_update_impl(
             cached_update: cached_valid.clone(),
         };
         save_update_cache(data_dir, &updated_cache);
+        crate::settings::trim_process_memory();
         return Ok(cached_valid);
     }
 
     if !(200..300).contains(&resp.status) {
+        crate::settings::trim_process_memory();
         return Err(format!("GitHub retornou HTTP {}.", resp.status));
     }
 
@@ -469,6 +478,7 @@ fn check_latest_update_impl(
         cached_update: newer.clone(),
     };
     save_update_cache(data_dir, &updated_cache);
+    crate::settings::trim_process_memory();
     Ok(newer)
 }
 
@@ -594,24 +604,50 @@ fn to_wide_z(s: &str) -> Vec<u16> {
 
 #[cfg(windows)]
 fn query_header_wide(h_req: *mut core::ffi::c_void, name: &str) -> Option<String> {
+    use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, GetLastError};
     use windows_sys::Win32::Networking::WinHttp::{WINHTTP_QUERY_CUSTOM, WinHttpQueryHeaders};
     let name_w = to_wide_z(name);
-    let mut buf = vec![0u16; 4096];
-    let mut byte_len = (buf.len() * 2) as u32;
+    let mut stack_buf = [0u16; 512];
+    let mut byte_len = (stack_buf.len() * 2) as u32;
     let mut idx: u32 = 0;
     let ok = unsafe {
         WinHttpQueryHeaders(
             h_req,
             WINHTTP_QUERY_CUSTOM,
             name_w.as_ptr(),
-            buf.as_mut_ptr().cast(),
+            stack_buf.as_mut_ptr().cast(),
             &mut byte_len,
             &mut idx,
         )
     };
     if ok != 0 && byte_len > 0 {
-        let u16_len = (byte_len as usize / 2).min(buf.len());
-        let s = String::from_utf16_lossy(&buf[..u16_len]).trim().to_owned();
+        let u16_len = (byte_len as usize / 2).min(stack_buf.len());
+        let s = String::from_utf16_lossy(&stack_buf[..u16_len])
+            .trim()
+            .to_owned();
+        return (!s.is_empty()).then_some(s);
+    }
+    if unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER || byte_len == 0 || byte_len > 16384 {
+        return None;
+    }
+    let mut heap_buf = vec![0u16; (byte_len as usize).div_ceil(2)];
+    let mut heap_byte_len = (heap_buf.len() * 2) as u32;
+    idx = 0;
+    let ok2 = unsafe {
+        WinHttpQueryHeaders(
+            h_req,
+            WINHTTP_QUERY_CUSTOM,
+            name_w.as_ptr(),
+            heap_buf.as_mut_ptr().cast(),
+            &mut heap_byte_len,
+            &mut idx,
+        )
+    };
+    if ok2 != 0 && heap_byte_len > 0 {
+        let u16_len = (heap_byte_len as usize / 2).min(heap_buf.len());
+        let s = String::from_utf16_lossy(&heap_buf[..u16_len])
+            .trim()
+            .to_owned();
         (!s.is_empty()).then_some(s)
     } else {
         None
@@ -860,7 +896,15 @@ where
         ));
     }
 
-    let mut writer = BufWriter::with_capacity(256 * 1024, file);
+    struct DownloadTrimGuard;
+    impl Drop for DownloadTrimGuard {
+        fn drop(&mut self) {
+            crate::settings::trim_process_memory();
+        }
+    }
+    let _trim_guard = DownloadTrimGuard;
+
+    let mut writer = BufWriter::with_capacity(64 * 1024, file);
     let mut hasher = crate::singbox::FastSha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     let mut downloaded: u64 = 0;
@@ -1038,6 +1082,7 @@ pub fn spawn_relaunch_after_update(
     current_exe: &Path,
     backup_exe: &Path,
 ) -> Result<(), UpdateApplyError> {
+    let _spawn_guard = crate::settings::enter_normal_priority_for_spawn();
     Command::new(current_exe)
         .arg("--wait-pid")
         .arg(std::process::id().to_string())

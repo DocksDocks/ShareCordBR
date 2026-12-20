@@ -195,6 +195,13 @@ mod win {
         }
 
         pub fn try_open_adapter(alias: &str) -> Result<Option<Self>, String> {
+            Self::try_open_adapter_with_notify(alias, true)
+        }
+
+        pub fn try_open_adapter_with_notify(
+            alias: &str,
+            register_notify: bool,
+        ) -> Result<Option<Self>, String> {
             let mut luid: NET_LUID_LH = unsafe { std::mem::zeroed() };
             let err = with_utf16_z(alias, |ptr| unsafe {
                 ConvertInterfaceAliasToLuid(ptr, &mut luid)
@@ -220,15 +227,17 @@ mod win {
                 wintun_luid: unsafe { luid.Value },
             });
             let mut notify_handle: HANDLE = core::ptr::null_mut();
-            let _ = unsafe {
-                NotifyRouteChange2(
-                    AF_UNSPEC,
-                    Some(route_change_cb),
-                    Arc::as_ptr(&route_dirty) as *const c_void,
-                    0,
-                    &mut notify_handle,
-                )
-            };
+            if register_notify {
+                let _ = unsafe {
+                    NotifyRouteChange2(
+                        AF_UNSPEC,
+                        Some(route_change_cb),
+                        Arc::as_ptr(&route_dirty) as *const c_void,
+                        0,
+                        &mut notify_handle,
+                    )
+                };
+            }
 
             Ok(Some(Self {
                 luid,
@@ -1000,6 +1009,13 @@ mod win {
             Ok(Some(Self {
                 installed: Vec::new(),
             }))
+        }
+
+        pub fn try_open_adapter_with_notify(
+            alias: &str,
+            _register_notify: bool,
+        ) -> Result<Option<Self>, String> {
+            Self::try_open_adapter(alias)
         }
 
         pub fn wait_for_adapter(_alias: &str, _timeout: Duration) -> Result<Self, String> {

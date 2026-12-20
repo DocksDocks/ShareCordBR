@@ -154,6 +154,14 @@ pub struct StreamSplitter {
     cached_camera_count: usize,
 }
 
+const MAX_TRACKED_META_CONNS: usize = 64;
+
+fn shrink_if_empty<T>(v: &mut Vec<T>) {
+    if v.is_empty() && v.capacity() > 0 {
+        *v = Vec::new();
+    }
+}
+
 impl StreamSplitter {
     pub fn new() -> Self {
         Self::default()
@@ -403,6 +411,9 @@ impl StreamSplitter {
                 self.prefixes_dirty = true;
                 self.stream_count_dirty = true;
                 self.media_dirty = true;
+                if self.phoenix_streams.is_empty() {
+                    self.phoenix_golive_video_streams.clear();
+                }
                 changed = true;
             }
             if rc {
@@ -966,7 +977,9 @@ impl StreamSplitter {
                             let was_active = self.phoenix_camera_active();
                             let was_routed = self.is_phoenix_camera_routed();
                             self.phoenix_voice_video_streams.remove(stream);
-                            self.phoenix_golive_video_streams.insert(stream.to_owned());
+                            if !self.phoenix_golive_video_streams.contains(stream) {
+                                self.phoenix_golive_video_streams.insert(stream.to_owned());
+                            }
                             return self.finish_phoenix_camera_change(
                                 was_active,
                                 was_routed,
@@ -977,7 +990,9 @@ impl StreamSplitter {
                             let was_active = self.phoenix_camera_active();
                             let was_routed = self.is_phoenix_camera_routed();
                             self.phoenix_golive_video_streams.remove(stream);
-                            self.phoenix_voice_video_streams.insert(stream.to_owned());
+                            if !self.phoenix_voice_video_streams.contains(stream) {
+                                self.phoenix_voice_video_streams.insert(stream.to_owned());
+                            }
                             return self.finish_phoenix_camera_change(
                                 was_active,
                                 was_routed,
@@ -1017,12 +1032,15 @@ impl StreamSplitter {
                 if let Some(f) = fields {
                     let event = f.event.as_deref().unwrap_or("");
                     if let Some(ConnField::Num(conn)) = &f.conn {
-                        if let Some(pid) = owner_pid {
-                            self.phoenix_conn_owners.insert(*conn, pid);
-                        }
                         if event == "VOICE_SERVER_UPDATE" {
+                            if let Some(pid) = owner_pid {
+                                self.phoenix_conn_owners.insert(*conn, pid);
+                            }
                             return self.set_phoenix_conn_kind(*conn, ConnKind::Voice);
                         } else if event == "STREAM_SERVER_UPDATE" {
+                            if let Some(pid) = owner_pid {
+                                self.phoenix_conn_owners.insert(*conn, pid);
+                            }
                             let mut changed = self.set_phoenix_conn_kind(*conn, ConnKind::Stream);
                             if !self.phoenix_streams.contains_key(conn) {
                                 let was_pending = self.pending_since.is_some();
@@ -1154,7 +1172,9 @@ impl StreamSplitter {
                 {
                     let was_active = self.phoenix_camera_active();
                     let was_routed = self.is_phoenix_camera_routed();
-                    self.phoenix_voice_video_streams.insert(key.to_owned());
+                    if !self.phoenix_voice_video_streams.contains(key) {
+                        self.phoenix_voice_video_streams.insert(key.to_owned());
+                    }
                     return self.finish_phoenix_camera_change(
                         was_active,
                         was_routed,
@@ -1175,11 +1195,9 @@ impl StreamSplitter {
                         .unwrap_or_default();
                     let should_drop = |entry: &str| {
                         user.is_some_and(|u| entry == u)
-                            || ssrcs.iter().any(|s| {
-                                entry == *s
-                                    || entry
-                                        .strip_suffix(s.as_str())
-                                        .is_some_and(|pre| pre.ends_with('-'))
+                            || ssrcs.iter().any(|&s| {
+                                entry == s
+                                    || entry.strip_suffix(s).is_some_and(|pre| pre.ends_with('-'))
                             })
                     };
                     let was_active = self.phoenix_camera_active();
@@ -1233,6 +1251,9 @@ impl StreamSplitter {
                     if let Some(f) = fields
                         && let (Some(conn), Some(ssrc)) = (f.connection, f.ssrc)
                     {
+                        if let Some(pid) = owner_pid {
+                            self.phoenix_conn_owners.insert(conn, pid);
+                        }
                         self.phoenix_voice_ssrcs.insert(conn, ssrc);
                     }
                     return false;
@@ -1254,6 +1275,9 @@ impl StreamSplitter {
                         self.prefixes_dirty = true;
                         self.stream_count_dirty = true;
                         self.media_dirty = true;
+                        if self.phoenix_streams.is_empty() {
+                            self.phoenix_golive_video_streams.clear();
+                        }
                         changed = true;
                     }
                     if rc {
@@ -1264,10 +1288,12 @@ impl StreamSplitter {
                     if rv {
                         self.media_dirty = true;
                         if was_routed {
-                            if self.phoenix_voice.is_empty() && allow_pending_arm {
+                            if self.phoenix_voice.is_empty() {
                                 self.phoenix_voice_video_streams.clear();
                                 self.phoenix_self_camera = false;
-                                if was_active || self.phoenix_camera_hold_until.is_none() {
+                                if allow_pending_arm
+                                    && (was_active || self.phoenix_camera_hold_until.is_none())
+                                {
                                     self.phoenix_camera_hold_until = Some(now + CAMERA_COOLDOWN);
                                 }
                             }
@@ -1284,6 +1310,7 @@ impl StreamSplitter {
                         self.clear_pending();
                         changed = true;
                     }
+                    self.maybe_prune_inactive_phoenix_meta();
                     return changed;
                 }
             }
@@ -1292,8 +1319,26 @@ impl StreamSplitter {
         false
     }
 
+    fn maybe_prune_inactive_phoenix_meta(&mut self) {
+        if self.phoenix_conn_kinds.len() > MAX_TRACKED_META_CONNS {
+            let streams = &self.phoenix_streams;
+            let voice = &self.phoenix_voice;
+            let cam = &self.phoenix_camera_conns;
+            self.phoenix_conn_kinds
+                .retain(|k, _| streams.contains_key(k) || voice.contains_key(k) || cam.contains(k));
+            let kinds = &self.phoenix_conn_kinds;
+            self.phoenix_conn_addrs.retain(|k, _| kinds.contains_key(k));
+            self.phoenix_conn_owners
+                .retain(|k, _| kinds.contains_key(k));
+            self.phoenix_voice_ssrcs
+                .retain(|k, _| kinds.contains_key(k));
+        }
+        shrink_if_empty(&mut self.cached_prefixes);
+    }
+
     fn set_phoenix_conn_kind(&mut self, conn: u64, kind: ConnKind) -> bool {
         self.phoenix_conn_kinds.insert(conn, kind);
+        self.maybe_prune_inactive_phoenix_meta();
         if let Some(ip) = self.phoenix_conn_addrs.get(&conn).copied() {
             match kind {
                 ConnKind::Stream => {
@@ -1438,7 +1483,7 @@ fn sink_wants_has_video_ssrc(json: &str) -> bool {
     false
 }
 
-fn parse_ascii_ssrc_list(raw: &str) -> Vec<String> {
+fn parse_ascii_ssrc_list(raw: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let bytes = raw.as_bytes();
     let mut i = 0;
@@ -1448,7 +1493,7 @@ fn parse_ascii_ssrc_list(raw: &str) -> Vec<String> {
             while i < bytes.len() && bytes[i].is_ascii_digit() {
                 i += 1;
             }
-            out.push(raw[start..i].to_owned());
+            out.push(&raw[start..i]);
         } else {
             i += 1;
         }
@@ -1595,6 +1640,7 @@ pub struct DualLogTailer {
     app_data: Option<PathBuf>,
     local_app_data: Option<PathBuf>,
     static_candidates: Vec<PathBuf>,
+    phoenix_log_dirs: Vec<PathBuf>,
     files: Vec<TailedFile>,
     read_buf: Vec<u8>,
     last_scan: Instant,
@@ -1604,15 +1650,17 @@ impl DualLogTailer {
     pub fn new(app_data: Option<PathBuf>, local_app_data: Option<PathBuf>) -> Self {
         let static_candidates =
             build_static_candidates(app_data.as_deref(), local_app_data.as_deref());
+        let phoenix_log_dirs = build_phoenix_log_dirs(local_app_data.as_deref());
         let mut tailer = Self {
             app_data,
             local_app_data,
             static_candidates,
+            phoenix_log_dirs,
             files: Vec::new(),
             read_buf: vec![0u8; READ_BUF_BYTES],
             last_scan: Instant::now() - Duration::from_secs(60),
         };
-        tailer.refresh_paths(true, None);
+        tailer.refresh_paths(true, None, BACKFILL_MAX_BYTES);
         tailer
     }
 
@@ -1623,17 +1671,29 @@ impl DualLogTailer {
         local_app_data: Option<PathBuf>,
         splitter: &mut StreamSplitter,
     ) -> Self {
+        Self::new_seeded_with_cap(app_data, local_app_data, splitter, BACKFILL_MAX_BYTES)
+    }
+
+    /// Like [`Self::new_seeded`], but caps initial backfill per file to `backfill_cap_bytes`.
+    pub fn new_seeded_with_cap(
+        app_data: Option<PathBuf>,
+        local_app_data: Option<PathBuf>,
+        splitter: &mut StreamSplitter,
+        backfill_cap_bytes: u64,
+    ) -> Self {
         let static_candidates =
             build_static_candidates(app_data.as_deref(), local_app_data.as_deref());
+        let phoenix_log_dirs = build_phoenix_log_dirs(local_app_data.as_deref());
         let mut tailer = Self {
             app_data,
             local_app_data,
             static_candidates,
+            phoenix_log_dirs,
             files: Vec::new(),
             read_buf: vec![0u8; READ_BUF_BYTES],
             last_scan: Instant::now(),
         };
-        tailer.refresh_paths(true, Some(splitter));
+        tailer.refresh_paths(true, Some(splitter), backfill_cap_bytes);
         splitter.clear_pending();
         splitter.electron_camera_hold_until = None;
         splitter.phoenix_camera_hold_until = None;
@@ -1688,20 +1748,22 @@ impl DualLogTailer {
 
         if force_scan || now.saturating_duration_since(self.last_scan) >= Duration::from_secs(3) {
             mutated |= self.prune_dead_files(splitter);
-            self.refresh_paths(false, None);
+            self.refresh_paths(false, None, BACKFILL_MAX_BYTES);
             self.last_scan = now;
         }
 
         for tf in &mut self.files {
-            // Re-open if missing handle or file identity rotated on disk.
-            let reopened = if tf.handle.is_none() {
-                open_shared_read(&tf.path).ok()
-            } else if force_scan {
-                let cur_id = path_identity(&tf.path);
-                if cur_id.is_some() && cur_id != tf.identity {
+            // Re-open missing handles or rotated files only on scan cadence to avoid 40 Hz CreateFileW.
+            let reopened = if force_scan {
+                if tf.handle.is_none() {
                     open_shared_read(&tf.path).ok()
                 } else {
-                    None
+                    let cur_id = path_identity(&tf.path);
+                    if cur_id.is_some() && cur_id != tf.identity {
+                        open_shared_read(&tf.path).ok()
+                    } else {
+                        None
+                    }
                 }
             } else {
                 None
@@ -1709,8 +1771,29 @@ impl DualLogTailer {
             if let Some(f) = reopened {
                 let id = file_size_and_identity(&f).map(|(_, i)| i);
                 if id != tf.identity && tf.identity.is_some() {
+                    // Drain remaining bytes of the rotated-out handle so close events are not lost.
+                    if let Some(mut old_file) = tf.handle.take()
+                        && let Some((old_len, _)) = file_size_and_identity(&old_file)
+                        && old_len > tf.offset
+                    {
+                        let remaining = old_len.saturating_sub(tf.offset).min(BACKFILL_MAX_BYTES);
+                        let drain_start = old_len.saturating_sub(remaining);
+                        if drain_start > 0 {
+                            let _ = old_file.seek(SeekFrom::Start(drain_start));
+                        }
+                        mutated |= drain_file_lines(
+                            &mut old_file,
+                            &mut self.read_buf,
+                            &mut tf.byte_buf,
+                            &mut tf.discarding_long_line,
+                            splitter,
+                            now,
+                            tf.owner_pid,
+                            remaining,
+                        );
+                    }
                     tf.offset = 0;
-                    tf.byte_buf.clear();
+                    tf.byte_buf = Vec::new();
                     tf.discarding_long_line = false;
                 }
                 tf.identity = id;
@@ -1722,12 +1805,13 @@ impl DualLogTailer {
             };
             let Some((len, id)) = file_size_and_identity(file) else {
                 tf.handle = None;
+                tf.byte_buf = Vec::new();
                 continue;
             };
             if Some(id) != tf.identity || len < tf.offset {
                 tf.identity = Some(id);
                 tf.offset = 0;
-                tf.byte_buf.clear();
+                tf.byte_buf = Vec::new();
                 tf.discarding_long_line = false;
             }
             if len == tf.offset {
@@ -1735,6 +1819,7 @@ impl DualLogTailer {
             }
             if file.seek(SeekFrom::Start(tf.offset)).is_err() {
                 tf.handle = None;
+                tf.byte_buf = Vec::new();
                 continue;
             }
 
@@ -1767,13 +1852,13 @@ impl DualLogTailer {
                                             mutated = true;
                                         }
                                     }
-                                    tf.byte_buf.clear();
+                                    tf.byte_buf = Vec::new();
                                 }
                                 slice = &slice[nl + 1..];
                             } else {
                                 if !tf.discarding_long_line {
                                     if tf.byte_buf.len() + slice.len() > MAX_LINE_BYTES {
-                                        tf.byte_buf.clear();
+                                        tf.byte_buf = Vec::new();
                                         tf.discarding_long_line = true;
                                     } else {
                                         tf.byte_buf.extend_from_slice(slice);
@@ -1786,6 +1871,7 @@ impl DualLogTailer {
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => {
                         tf.handle = None;
+                        tf.byte_buf = Vec::new();
                         break;
                     }
                 }
@@ -1817,21 +1903,35 @@ impl DualLogTailer {
         changed
     }
 
-    fn refresh_paths(&mut self, seed_existing: bool, mut splitter: Option<&mut StreamSplitter>) {
+    fn refresh_paths(
+        &mut self,
+        seed_existing: bool,
+        mut splitter: Option<&mut StreamSplitter>,
+        backfill_cap_bytes: u64,
+    ) {
         let candidates = self.discover_log_paths();
         let now = Instant::now();
         for (path, owner_pid) in candidates {
             if self.files.iter().any(|f| f.path == path) {
                 continue;
             }
-            let handle = open_shared_read(&path).ok();
+            let mut handle = open_shared_read(&path).ok();
             let size_id = handle.as_ref().and_then(file_size_and_identity);
             let initial_offset = if seed_existing {
                 let len = size_id.map_or(0, |(l, _)| l);
                 if let Some(sp) = splitter.as_deref_mut()
                     && len > 0
+                    && let Some(file) = handle.as_mut()
                 {
-                    backfill_file(&path, len, sp, now, owner_pid);
+                    backfill_open_file(
+                        file,
+                        &mut self.read_buf,
+                        len,
+                        backfill_cap_bytes,
+                        sp,
+                        now,
+                        owner_pid,
+                    );
                 }
                 len
             } else {
@@ -1856,49 +1956,40 @@ impl DualLogTailer {
                 paths.push((p.clone(), None));
             }
         }
-        if let Some(local) = &self.local_app_data {
-            for root_name in [
-                "DiscordPhoenix",
-                "DiscordDevelopment",
-                "Discord",
-                "DiscordPTB",
-                "DiscordCanary",
-            ] {
-                let logs_dir = local.join(root_name).join("logs");
-                let Ok(entries) = fs::read_dir(&logs_dir) else {
+        for logs_dir in &self.phoenix_log_dirs {
+            let Ok(entries) = fs::read_dir(logs_dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name_s = name.to_string_lossy();
+                let Some(rest) = name_s.strip_prefix("process-") else {
                     continue;
                 };
-                for entry in entries.flatten() {
-                    let name = entry.file_name();
-                    let name_s = name.to_string_lossy();
-                    let Some(rest) = name_s.strip_prefix("process-") else {
+                let owner_pid = parse_process_dir_pid(rest);
+                if let Some(pid) = owner_pid {
+                    if !crate::tunnel::is_process_alive(pid) {
                         continue;
-                    };
-                    let owner_pid = parse_process_dir_pid(rest);
-                    if let Some(pid) = owner_pid {
-                        if !crate::tunnel::is_process_alive(pid) {
-                            continue;
-                        }
-                    } else {
-                        let recent = entry
-                            .metadata()
-                            .ok()
-                            .and_then(|m| m.modified().ok())
-                            .and_then(|mt| SystemTime::now().duration_since(mt).ok())
-                            .is_some_and(|age| age <= STALE_PROC_MTIME_LIMIT);
-                        if !recent {
-                            continue;
-                        }
                     }
-                    let proc_dir = entry.path();
-                    // Only tail active `libdiscord.log`, never rotated `libdiscord.1.log` (10+ MB).
-                    let candidate = proc_dir.join("libdiscord.log");
-                    if candidate.is_file()
-                        && !self.files.iter().any(|f| f.path == candidate)
-                        && !paths.iter().any(|(p, _)| p == &candidate)
-                    {
-                        paths.push((candidate, owner_pid));
+                } else {
+                    let recent = entry
+                        .metadata()
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|mt| SystemTime::now().duration_since(mt).ok())
+                        .is_some_and(|age| age <= STALE_PROC_MTIME_LIMIT);
+                    if !recent {
+                        continue;
                     }
+                }
+                let proc_dir = entry.path();
+                // Only tail active `libdiscord.log`, never rotated `libdiscord.1.log` (10+ MB).
+                let candidate = proc_dir.join("libdiscord.log");
+                if candidate.is_file()
+                    && !self.files.iter().any(|f| f.path == candidate)
+                    && !paths.iter().any(|(p, _)| p == &candidate)
+                {
+                    paths.push((candidate, owner_pid));
                 }
             }
         }
@@ -1938,6 +2029,23 @@ fn build_static_candidates(app_data: Option<&Path>, local_app_data: Option<&Path
     out
 }
 
+fn build_phoenix_log_dirs(local_app_data: Option<&Path>) -> Vec<PathBuf> {
+    let Some(local) = local_app_data else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(5);
+    for root_name in [
+        "DiscordPhoenix",
+        "DiscordDevelopment",
+        "Discord",
+        "DiscordPTB",
+        "DiscordCanary",
+    ] {
+        out.push(local.join(root_name).join("logs"));
+    }
+    out
+}
+
 fn open_shared_read(path: &Path) -> std::io::Result<File> {
     #[cfg(windows)]
     {
@@ -1951,26 +2059,84 @@ fn open_shared_read(path: &Path) -> std::io::Result<File> {
     }
 }
 
-fn backfill_file(
-    path: &Path,
+#[allow(clippy::too_many_arguments)]
+fn drain_file_lines(
+    file: &mut File,
+    read_buf: &mut [u8],
+    line_buf: &mut Vec<u8>,
+    discarding: &mut bool,
+    splitter: &mut StreamSplitter,
+    now: Instant,
+    owner_pid: Option<u32>,
+    max_bytes: u64,
+) -> bool {
+    let mut mutated = false;
+    let mut remaining = max_bytes;
+    while remaining > 0 {
+        let cap = (read_buf.len() as u64).min(remaining) as usize;
+        match file.read(&mut read_buf[..cap]) {
+            Ok(0) => break,
+            Ok(n) => {
+                remaining = remaining.saturating_sub(n as u64);
+                let mut slice = &read_buf[..n];
+                while !slice.is_empty() {
+                    if let Some(nl) = memchr(b'\n', slice) {
+                        let part = &slice[..nl];
+                        if *discarding {
+                            *discarding = false;
+                        } else if line_buf.is_empty() {
+                            if splitter.feed_bytes_mut(part, now, true, owner_pid) {
+                                mutated = true;
+                            }
+                        } else {
+                            let room = MAX_LINE_BYTES.saturating_sub(line_buf.len());
+                            if part.len() <= room {
+                                line_buf.extend_from_slice(part);
+                                if splitter.feed_bytes_mut(line_buf, now, true, owner_pid) {
+                                    mutated = true;
+                                }
+                            }
+                            *line_buf = Vec::new();
+                        }
+                        slice = &slice[nl + 1..];
+                    } else {
+                        if !*discarding {
+                            if line_buf.len() + slice.len() > MAX_LINE_BYTES {
+                                *line_buf = Vec::new();
+                                *discarding = true;
+                            } else {
+                                line_buf.extend_from_slice(slice);
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    mutated
+}
+
+fn backfill_open_file(
+    file: &mut File,
+    read_buf: &mut [u8],
     len: u64,
+    backfill_cap_bytes: u64,
     splitter: &mut StreamSplitter,
     now: Instant,
     owner_pid: Option<u32>,
 ) {
-    let Ok(mut file) = open_shared_read(path) else {
-        return;
-    };
-    let start = len.saturating_sub(BACKFILL_MAX_BYTES);
-    if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
+    let start = len.saturating_sub(backfill_cap_bytes);
+    if file.seek(SeekFrom::Start(start)).is_err() {
         return;
     }
-    let mut read_buf = vec![0u8; READ_BUF_BYTES];
-    let mut line_buf = Vec::with_capacity(1024);
+    let mut line_buf = Vec::new();
     let mut skip_first = start > 0;
     let mut discarding = false;
     loop {
-        match file.read(&mut read_buf) {
+        match file.read(read_buf) {
             Ok(0) => break,
             Ok(n) => {
                 let mut slice = &read_buf[..n];
@@ -1989,13 +2155,13 @@ fn backfill_file(
                                 line_buf.extend_from_slice(part);
                                 splitter.feed_bytes_mut(&line_buf, now, false, owner_pid);
                             }
-                            line_buf.clear();
+                            line_buf = Vec::new();
                         }
                         slice = &slice[nl + 1..];
                     } else {
                         if !skip_first && !discarding {
                             if line_buf.len() + slice.len() > MAX_LINE_BYTES {
-                                line_buf.clear();
+                                line_buf = Vec::new();
                                 discarding = true;
                             } else {
                                 line_buf.extend_from_slice(slice);
@@ -2009,6 +2175,29 @@ fn backfill_file(
             Err(_) => break,
         }
     }
+}
+
+#[cfg(test)]
+fn backfill_file(
+    path: &Path,
+    len: u64,
+    splitter: &mut StreamSplitter,
+    now: Instant,
+    owner_pid: Option<u32>,
+) {
+    let Ok(mut file) = open_shared_read(path) else {
+        return;
+    };
+    let mut read_buf = vec![0u8; READ_BUF_BYTES];
+    backfill_open_file(
+        &mut file,
+        &mut read_buf,
+        len,
+        BACKFILL_MAX_BYTES,
+        splitter,
+        now,
+        owner_pid,
+    );
 }
 
 #[cfg(test)]
@@ -2109,6 +2298,7 @@ mod tests {
             app_data: None,
             local_app_data: None,
             static_candidates: Vec::new(),
+            phoenix_log_dirs: Vec::new(),
             files: Vec::new(),
             read_buf: vec![0u8; READ_BUF_BYTES],
             last_scan: t0,
@@ -2299,6 +2489,7 @@ mod tests {
             app_data: None,
             local_app_data: None,
             static_candidates: Vec::new(),
+            phoenix_log_dirs: Vec::new(),
             files: vec![TailedFile {
                 path: log_path.clone(),
                 owner_pid: None,

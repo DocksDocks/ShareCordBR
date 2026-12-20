@@ -378,51 +378,57 @@ mod win_dns {
         let mut hints: ADDRINFOEXW = unsafe { core::mem::zeroed() };
         hints.ai_family = i32::from(family);
 
+        const MAX_CONCURRENT_DNS: usize = 4;
         let service_w: [u16; 4] = [b'4' as u16, b'4' as u16, b'3' as u16, 0];
         let mut queries: Vec<(usize, Box<AsyncQuery>, Vec<u16>)> = Vec::with_capacity(hosts.len());
-
-        for (idx, &host) in hosts.iter().enumerate() {
-            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-                break;
-            }
-            let Some(mut q) = AsyncQuery::new() else {
-                continue;
-            };
-            let host_w: Vec<u16> = host.encode_utf16().chain(core::iter::once(0)).collect();
-            let rc = unsafe {
-                GetAddrInfoExW(
-                    host_w.as_ptr(),
-                    service_w.as_ptr(),
-                    NS_DNS,
-                    core::ptr::null(),
-                    &hints,
-                    &mut q.result,
-                    core::ptr::null(),
-                    &q.ov,
-                    None,
-                    &mut q.cancel_handle,
-                )
-            };
-            if rc == 0 {
-                q.done = true;
-                q.collect_public_ips(&mut outputs[idx]);
-                unsafe {
-                    CloseHandle(q.event);
-                }
-            } else if rc == WSA_IO_PENDING {
-                queries.push((idx, q, host_w));
-            } else {
-                unsafe {
-                    CloseHandle(q.event);
-                }
-            }
-        }
-
         let deadline = Instant::now() + timeout;
-        let mut handles: Vec<HANDLE> = Vec::with_capacity(queries.len());
-        let mut map_indices: Vec<usize> = Vec::with_capacity(queries.len());
+        let mut handles: Vec<HANDLE> = Vec::with_capacity(MAX_CONCURRENT_DNS);
+        let mut map_indices: Vec<usize> = Vec::with_capacity(MAX_CONCURRENT_DNS);
+        let mut next_idx = 0usize;
+        let mut active_count = 0usize;
 
         loop {
+            while active_count < MAX_CONCURRENT_DNS && next_idx < hosts.len() {
+                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) || Instant::now() >= deadline {
+                    break;
+                }
+                let idx = next_idx;
+                let host = hosts[idx];
+                next_idx += 1;
+                let Some(mut q) = AsyncQuery::new() else {
+                    continue;
+                };
+                let host_w: Vec<u16> = host.encode_utf16().chain(core::iter::once(0)).collect();
+                let rc = unsafe {
+                    GetAddrInfoExW(
+                        host_w.as_ptr(),
+                        service_w.as_ptr(),
+                        NS_DNS,
+                        core::ptr::null(),
+                        &hints,
+                        &mut q.result,
+                        core::ptr::null(),
+                        &q.ov,
+                        None,
+                        &mut q.cancel_handle,
+                    )
+                };
+                if rc == 0 {
+                    q.done = true;
+                    q.collect_public_ips(&mut outputs[idx]);
+                    unsafe {
+                        CloseHandle(q.event);
+                    }
+                } else if rc == WSA_IO_PENDING {
+                    queries.push((idx, q, host_w));
+                    active_count += 1;
+                } else {
+                    unsafe {
+                        CloseHandle(q.event);
+                    }
+                }
+            }
+
             handles.clear();
             map_indices.clear();
             for (qi, (_, q, _)) in queries.iter().enumerate() {
@@ -470,6 +476,7 @@ mod win_dns {
                         let qi = map_indices[idx as usize];
                         let (out_idx, ref mut q, _) = queries[qi];
                         q.done = true;
+                        active_count = active_count.saturating_sub(1);
                         q.collect_public_ips(&mut outputs[out_idx]);
                     }
                 }
@@ -488,6 +495,7 @@ mod win_dns {
                 let qi = map_indices[idx as usize];
                 let (out_idx, ref mut q, _) = queries[qi];
                 q.done = true;
+                active_count = active_count.saturating_sub(1);
                 q.collect_public_ips(&mut outputs[out_idx]);
             } else {
                 break;

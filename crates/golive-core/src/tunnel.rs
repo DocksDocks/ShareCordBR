@@ -32,12 +32,13 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
 
-const STDERR_RING_CAP: usize = 128;
+const STDERR_RING_CAP: usize = 64;
 const STDERR_LINE_MAX_CHARS: usize = 240;
 const STDERR_READ_CAP_BYTES: usize = 4096;
 const PEER_DNS_TTL: Duration = Duration::from_secs(60);
 const DEFAULT_PEER_DNS_TIMEOUT: Duration = Duration::from_millis(1500);
 const DIAG_DNS_TIMEOUT: Duration = Duration::from_millis(2000);
+const DAEMON_THREAD_STACK_BYTES: usize = 256 * 1024;
 
 static RUN_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -420,9 +421,7 @@ pub fn is_daemon_process_alive(pid: u32, run_id: &str) -> bool {
         GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
-    if !run_id.is_empty()
-        && win_ipc::is_named_event_present(&win_ipc::alive_event_name_for_run(run_id))
-    {
+    if !run_id.is_empty() && win_ipc::is_alive_event_present_for_run(run_id) {
         return true;
     }
     if pid == 0 {
@@ -610,6 +609,33 @@ mod win_ipc {
         }
     }
 
+    pub fn is_alive_event_present_for_run(run_id: &str) -> bool {
+        const PREFIX: &str = r"Local\ShareCordBR-Alive-";
+        let mut stack_buf = [0u16; 128];
+        let mut len = 0usize;
+        let mut fits = true;
+        for unit in PREFIX.encode_utf16().chain(run_id.encode_utf16()) {
+            if len >= stack_buf.len() - 1 {
+                fits = false;
+                break;
+            }
+            stack_buf[len] = unit;
+            len += 1;
+        }
+        if fits {
+            stack_buf[len] = 0;
+            let h = unsafe { OpenEventW(SYNCHRONIZE, 0, stack_buf.as_ptr()) };
+            if h.is_null() {
+                false
+            } else {
+                unsafe { CloseHandle(h) };
+                true
+            }
+        } else {
+            is_named_event_present(&alive_event_name_for_run(run_id))
+        }
+    }
+
     pub fn reset_event(h: &OwnedHandle) {
         if !h.0.is_null() {
             unsafe {
@@ -635,7 +661,7 @@ mod win_ipc {
         dir_handle: OwnedHandle,
         event: OwnedHandle,
         ov: Box<OVERLAPPED>,
-        buf: Box<[u8; 4096]>,
+        buf: Box<[u8; 256]>,
         pending: bool,
     }
 
@@ -668,7 +694,7 @@ mod win_ipc {
                 dir_handle: OwnedHandle(dh),
                 event: OwnedHandle(ev),
                 ov,
-                buf: Box::new([0u8; 4096]),
+                buf: Box::new([0u8; 256]),
                 pending: false,
             };
             watcher.rearm();
@@ -1301,6 +1327,7 @@ where
     let prewarm_path = assets.exe_path.clone();
     let _ = thread::Builder::new()
         .name("prewarm-singbox".into())
+        .stack_size(DAEMON_THREAD_STACK_BYTES)
         .spawn(move || {
             if let Ok(mut f) = File::open(&prewarm_path) {
                 let mut sink = [0u8; 256 * 1024];
@@ -1345,6 +1372,7 @@ where
     let ready_event =
         win_ipc::create_shared_event(&win_ipc::ready_event_name_for_run(&run_id), true);
     let mut local_child: Option<Child> = None;
+    let _spawn_guard = crate::settings::enter_normal_priority_for_spawn();
     let elevated_child = if is_elevated() {
         on_stage("Iniciando adaptador de rede ShareCordBR…");
         let mut cmd = Command::new(&current_exe);
@@ -1380,6 +1408,7 @@ where
     };
 
     // Allow caller to overlap Discord stop with daemon startup immediately after UAC approval.
+    drop(_spawn_guard);
     on_daemon_launched();
 
     wait_for_daemon_ready(
@@ -1752,10 +1781,7 @@ pub fn stop_tunnel(data_dir: &Path) -> Result<(), String> {
         let alive_event_still_up = {
             #[cfg(windows)]
             {
-                had_alive_event
-                    && win_ipc::is_named_event_present(&win_ipc::alive_event_name_for_run(
-                        tracked_run_id,
-                    ))
+                had_alive_event && win_ipc::is_alive_event_present_for_run(tracked_run_id)
             }
             #[cfg(not(windows))]
             {
@@ -1878,6 +1904,7 @@ fn spawn_stderr_drain_with_handshake(
     let done_sig = Arc::clone(&done);
     let spawned = thread::Builder::new()
         .name("singbox-stderr".into())
+        .stack_size(DAEMON_THREAD_STACK_BYTES)
         .spawn(move || {
             let mut chunk = [0u8; 1024];
             let mut line_buf: Vec<u8> = Vec::with_capacity(512);
@@ -1909,6 +1936,9 @@ fn spawn_stderr_drain_with_handshake(
                     }
                 }
                 raw.clear();
+                if raw.capacity() > 512 {
+                    raw.shrink_to(512);
+                }
             };
 
             loop {
@@ -2356,6 +2386,7 @@ fn parse_route_addresses_from_config_bytes(bytes: &[u8]) -> Option<Vec<IpPrefix>
 }
 
 pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
+    crate::settings::set_process_background_mode(false);
     let pid = std::process::id();
     let mode_label = args.mode.cli_value().to_owned();
     let mut status_writer = StatusWriter::new(&args.state_dir);
@@ -2457,13 +2488,23 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
         .peer_ip
         .or_else(|| resolve_endpoint_host(&status_doc.endpoint));
 
-    // Resolve Discord hosts BEFORE spawning sing-box so we can inject `probe-in` allowlist in RAM.
-    let resolved_for_bypass = resolve_discord_hosts_cached_for(true, None);
+    // Skip redundant 20-host DNS resolution when the pre-built config already embeds route prefixes.
+    let resolved_for_bypass = if cfg_prefixes.is_none() {
+        Some(resolve_discord_hosts_cached_for(true, None))
+    } else {
+        None
+    };
     let gateway_probe_ip = resolved_for_bypass
-        .gateway_ips
-        .iter()
-        .copied()
-        .find(|ip| ip.is_ipv4())
+        .as_ref()
+        .and_then(|r| r.gateway_ips.iter().copied().find(|ip| ip.is_ipv4()))
+        .or_else(|| {
+            cfg_prefixes.as_ref().and_then(|prefs| {
+                prefs.iter().find_map(|p| match p {
+                    IpPrefix::V4(v4, _) => Some(IpAddr::V4(*v4)),
+                    IpPrefix::V6(..) => None,
+                })
+            })
+        })
         .unwrap_or(IpAddr::V4(Ipv4Addr::new(162, 159, 135, 232)));
     let probe_cfg = allocate_probe_inbound().ok();
     let config_bytes = match probe_cfg.as_ref() {
@@ -2481,11 +2522,10 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
 
-    // Bound Go runtime workers/GC pacing with safe headroom so userspace WireGuard never thrashes GC.
-    let gomaxprocs = thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8));
-    cmd.env("GOGC", "100")
-        .env("GOMEMLIMIT", "256MiB")
-        .env("GOMAXPROCS", gomaxprocs.to_string())
+    // Bound Go runtime workers/GC pacing so userspace WireGuard stays lean without GC thrashing.
+    cmd.env("GOGC", "40")
+        .env("GOMEMLIMIT", "64MiB")
+        .env("GOMAXPROCS", "2")
         .env_remove("GODEBUG");
 
     #[cfg(windows)]
@@ -2530,12 +2570,25 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
         .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from));
     let tailer_app_data = app_data.clone();
     let tailer_local_app_data = local_app_data.clone();
-    let seed_handle = thread::spawn(move || {
-        let mut splitter = StreamSplitter::new();
-        let tailer =
-            DualLogTailer::new_seeded(tailer_app_data, tailer_local_app_data, &mut splitter);
-        (splitter, tailer)
-    });
+    let seed_mode = args.mode;
+    let seed_handle = thread::Builder::new()
+        .name("log-seed".into())
+        .stack_size(DAEMON_THREAD_STACK_BYTES)
+        .spawn(move || {
+            let mut splitter = StreamSplitter::new();
+            let tailer = if seed_mode == RoutingMode::Full {
+                DualLogTailer::new_seeded_with_cap(
+                    tailer_app_data,
+                    tailer_local_app_data,
+                    &mut splitter,
+                    128 * 1024,
+                )
+            } else {
+                DualLogTailer::new_seeded(tailer_app_data, tailer_local_app_data, &mut splitter)
+            };
+            (splitter, tailer)
+        })
+        .ok();
 
     let stop_reason = || -> Option<&'static str> {
         if stop_run_file.exists() {
@@ -2617,7 +2670,10 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
         }
 
         if RouteController::is_adapter_alias_up(TUN_INTERFACE_NAME) {
-            match RouteController::try_open_adapter(TUN_INTERFACE_NAME) {
+            match RouteController::try_open_adapter_with_notify(
+                TUN_INTERFACE_NAME,
+                args.mode == RoutingMode::SplitVoiceBr,
+            ) {
                 Ok(Some(ctrl)) => break ctrl,
                 Ok(None) => {}
                 Err(err) => {
@@ -2678,19 +2734,38 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
         (RoutingMode::SplitVoiceBr, Some(base)) => (base, Vec::new()),
         (RoutingMode::Full, None) => (
             Vec::new(),
-            exclude_peer_ip(&full_mode_prefixes(&resolved_for_bypass), peer_ip),
+            exclude_peer_ip(
+                &full_mode_prefixes(resolved_for_bypass.as_ref().unwrap()),
+                peer_ip,
+            ),
         ),
         (RoutingMode::SplitVoiceBr, None) => (
-            exclude_peer_ip(&split_base_prefixes(&resolved_for_bypass), peer_ip),
+            exclude_peer_ip(
+                &split_base_prefixes(resolved_for_bypass.as_ref().unwrap()),
+                peer_ip,
+            ),
             Vec::new(),
         ),
     };
+    drop(resolved_for_bypass);
 
-    let (mut splitter, mut tailer) = seed_handle.join().unwrap_or_else(|_| {
-        let mut s = StreamSplitter::new();
-        let t = DualLogTailer::new_seeded(app_data.clone(), local_app_data.clone(), &mut s);
-        (s, t)
-    });
+    let (mut splitter, mut tailer) =
+        seed_handle
+            .and_then(|jh| jh.join().ok())
+            .unwrap_or_else(|| {
+                let mut s = StreamSplitter::new();
+                let t = if args.mode == RoutingMode::Full {
+                    DualLogTailer::new_seeded_with_cap(
+                        app_data.clone(),
+                        local_app_data.clone(),
+                        &mut s,
+                        128 * 1024,
+                    )
+                } else {
+                    DualLogTailer::new_seeded(app_data.clone(), local_app_data.clone(), &mut s)
+                };
+                (s, t)
+            });
 
     // Base static bypass contains only the WireGuard peer IP; CDN/updates/latency are bypassed
     // at L7 SNI inside sing-box so shared Cloudflare gateway VIPs never lose L3 coverage.
@@ -2939,13 +3014,20 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
         &active_diag_lines,
         Some(&stderr_drain.lines),
     );
+    drop(phys_gw_summary);
+    drop(wg_e2e_trace);
+    invalidate_peer_dns_cache();
 
     #[cfg(windows)]
-    let mut dir_watchers: Vec<win_ipc::DirWatcher> = tailer
-        .watch_dirs()
-        .iter()
-        .filter_map(|p| win_ipc::DirWatcher::new(p))
-        .collect();
+    let mut dir_watchers: Vec<win_ipc::DirWatcher> = if args.mode == RoutingMode::SplitVoiceBr {
+        tailer
+            .watch_dirs()
+            .iter()
+            .filter_map(|p| win_ipc::DirWatcher::new(p))
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     let mut exit_err: Option<String> = None;
     let exit_reason: String;
@@ -2957,6 +3039,7 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
     let mut last_rescan = Instant::now();
     let mut dir_event_fired = false;
     let mut probe_requested = false;
+    let mut force_scan = false;
 
     status_doc.active = true;
     status_doc.active_stream_routes = last_reported_streams;
@@ -2968,11 +3051,49 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
     status_doc.updated_unix_ms = unix_ms();
     status_writer.write(&status_doc);
     signal_ready();
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        unsafe {
+            crate::settings::trim_process_handle_working_set(child.as_raw_handle());
+        }
+    }
+    crate::settings::trim_process_memory();
 
     loop {
-        if let Some(reason) = stop_reason() {
-            exit_reason = reason.to_owned();
-            break;
+        let check_files = {
+            #[cfg(windows)]
+            {
+                force_scan || stop_event_run.is_none() || stop_event_global.is_none()
+            }
+            #[cfg(not(windows))]
+            {
+                true
+            }
+        };
+        if check_files {
+            if let Some(reason) = stop_reason() {
+                exit_reason = reason.to_owned();
+                break;
+            }
+        } else {
+            #[cfg(windows)]
+            {
+                use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+                use windows_sys::Win32::System::Threading::WaitForSingleObject;
+                if let Some(ev) = &stop_event_run
+                    && unsafe { WaitForSingleObject(ev.0, 0) } == WAIT_OBJECT_0
+                {
+                    exit_reason = "stop_event_run".to_owned();
+                    break;
+                }
+                if let Some(ev) = &stop_event_global
+                    && unsafe { WaitForSingleObject(ev.0, 0) } == WAIT_OBJECT_0
+                {
+                    exit_reason = "stop_event_global".to_owned();
+                    break;
+                }
+            }
         }
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -2992,7 +3113,7 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
             }
         }
 
-        if probe_requested || probe_signal.exists() {
+        if probe_requested || (check_files && probe_signal.exists()) {
             probe_requested = false;
             let _ = fs::remove_file(&probe_signal);
             if let Some(ref probe) = probe_cfg {
@@ -3015,13 +3136,16 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
         }
 
         let now = Instant::now();
-        let force_scan = now.saturating_duration_since(last_rescan) >= Duration::from_secs(3)
+        force_scan = now.saturating_duration_since(last_rescan) >= Duration::from_secs(3)
             || (dir_event_fired
                 && now.saturating_duration_since(last_rescan) >= Duration::from_millis(1500));
         dir_event_fired = false;
         let split_changed = tailer.poll_with_scan(&mut splitter, now, force_scan);
         if force_scan {
             last_rescan = now;
+            if !splitter.is_pending() {
+                let _ = crate::settings::trim_process_memory_throttled(Duration::from_secs(180));
+            }
         }
 
         match args.mode {
@@ -3102,7 +3226,7 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
                 if split_changed {
                     40
                 } else {
-                    250
+                    1000
                 }
             }
         };
@@ -3113,32 +3237,38 @@ pub fn run_tunnel_daemon(args: DaemonArgs) -> Result<(), String> {
             use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
             use windows_sys::Win32::System::Threading::WaitForMultipleObjects;
 
-            let mut handles: Vec<HANDLE> = Vec::with_capacity(4 + dir_watchers.len());
+            let mut handles: [HANDLE; 64] = [core::ptr::null_mut(); 64];
+            let mut handle_count = 0usize;
             if let Some(ev) = &stop_event_run {
-                handles.push(ev.0);
+                handles[handle_count] = ev.0;
+                handle_count += 1;
             }
             if let Some(ev) = &stop_event_global {
-                handles.push(ev.0);
+                handles[handle_count] = ev.0;
+                handle_count += 1;
             }
             let probe_idx = probe_event_run.as_ref().map(|ev| {
-                let i = handles.len();
-                handles.push(ev.0);
+                let i = handle_count;
+                handles[handle_count] = ev.0;
+                handle_count += 1;
                 i
             });
-            handles.push(child.as_raw_handle() as HANDLE);
-            let dir_start = handles.len();
+            handles[handle_count] = child.as_raw_handle() as HANDLE;
+            handle_count += 1;
+            let dir_start = handle_count;
             for dw in &dir_watchers {
-                if handles.len() < 64 {
-                    handles.push(dw.event_handle());
+                if handle_count < handles.len() {
+                    handles[handle_count] = dw.event_handle();
+                    handle_count += 1;
                 }
             }
             let rc = unsafe {
-                WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, wait_ms)
+                WaitForMultipleObjects(handle_count as u32, handles.as_ptr(), 0, wait_ms)
             };
             let idx = rc.wrapping_sub(WAIT_OBJECT_0) as usize;
             if probe_idx == Some(idx) {
                 probe_requested = true;
-            } else if idx >= dir_start && idx < handles.len() {
+            } else if idx >= dir_start && idx < handle_count {
                 let dw_idx = idx - dir_start;
                 dir_watchers[dw_idx].mark_signaled();
                 dir_event_fired = true;

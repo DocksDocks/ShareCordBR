@@ -10,7 +10,10 @@ mod ui;
 use golive_core::discord::{TargetMode, collect_routing_targets, discover_installations};
 use golive_core::proton::proton_session_path;
 use golive_core::routes::{RoutingMode, resolve_discord_hosts_cached};
-use golive_core::settings::{AppSettings, data_dir, load_settings, resolve_singbox_assets_in};
+use golive_core::settings::{
+    AppSettings, data_dir, load_settings, resolve_singbox_assets_in, set_process_background_mode,
+    trim_process_memory, try_claim_trim_cooldown,
+};
 use golive_core::tunnel::{
     DaemonArgs, DaemonStatus, DaemonStatusRead, build_and_validate_config,
     cleanup_stale_runtime_unchecked, is_daemon_process_alive, read_daemon_status,
@@ -21,8 +24,8 @@ use golive_core::wireguard::{
     discover_confs_in_limited, find_newest_valid_conf_in, load_profile_file,
 };
 use rune::{
-    App, AppSpec, CloseResponse, Label, QuitReason, QuitResponse, Titlebar, Tray, TrayEvent,
-    TraySpec, Tx, WindowHandle,
+    App, AppSpec, CloseResponse, CpuFirst, GpuMemoryPolicy, Label, QuitReason, QuitResponse,
+    Titlebar, Tray, TrayEvent, TraySpec, Tx, WindowHandle,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -37,7 +40,97 @@ use ui::{
 
 const APP_ID: &str = "br.com.sharecordbr.app";
 const DOWNLOADS_WATCH_TTL_MS: u64 = 10 * 60 * 1000;
+const BG_THREAD_STACK_BYTES: usize = 256 * 1024;
+const TRIM_THREAD_STACK_BYTES: usize = 128 * 1024;
 static STOP_POLLER: AtomicBool = AtomicBool::new(false);
+static TRIM_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+fn spawn_memory_trim(delay: Duration, throttled_gap: Option<Duration>) {
+    if let Some(gap) = throttled_gap
+        && !try_claim_trim_cooldown(gap)
+    {
+        return;
+    }
+    if TRIM_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let spawned = thread::Builder::new()
+        .name("mem-trim".into())
+        .stack_size(TRIM_THREAD_STACK_BYTES)
+        .spawn(move || {
+            struct ResetFlag;
+            impl Drop for ResetFlag {
+                fn drop(&mut self) {
+                    TRIM_IN_FLIGHT.store(false, Ordering::Release);
+                }
+            }
+            let _reset = ResetFlag;
+            if !delay.is_zero() {
+                thread::sleep(delay);
+            }
+            trim_process_memory();
+        });
+    if spawned.is_err() {
+        TRIM_IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
+
+fn on_window_rest(s: &mut AppState, _tx: &mut Tx) -> bool {
+    s.trim_idle_memory();
+    if !s.headless {
+        // Delay slightly so Rune finishes RuntimeCore::rest() / CpuPainter::give_back() first.
+        spawn_memory_trim(Duration::from_millis(200), Some(Duration::from_secs(30)));
+    }
+    false
+}
+
+fn on_memory_warning(s: &mut AppState, tx: &mut Tx) -> bool {
+    s.trim_idle_memory();
+    tx.request_cold_trim();
+    if !s.headless {
+        spawn_memory_trim(Duration::ZERO, None);
+    }
+    false
+}
+
+fn on_window_visibility(s: &mut AppState, visible: bool, _tx: &mut Tx) {
+    if s.headless {
+        return;
+    }
+    if visible {
+        set_process_background_mode(false);
+    } else {
+        s.trim_idle_memory();
+        set_process_background_mode(true);
+        spawn_memory_trim(Duration::from_millis(200), Some(Duration::from_secs(15)));
+    }
+}
+
+fn on_window_close(s: &mut AppState, tx: &mut Tx) {
+    s.show_license_modal = false;
+    s.show_settings_modal = false;
+    if !s.is_applying_update() {
+        s.show_update_modal = false;
+    }
+    if s.proton_modal
+        .as_ref()
+        .is_some_and(|m| !m.busy && m.hv.is_none() && m.pending_session.is_none())
+    {
+        s.close_proton_modal();
+    }
+    if s.proton_modal.is_none() {
+        s.watch_downloads_since.store(0, Ordering::Release);
+    }
+    s.trim_idle_memory();
+    tx.request_cold_trim();
+    if !s.headless {
+        set_process_background_mode(true);
+        spawn_memory_trim(Duration::from_millis(250), None);
+    }
+}
 
 fn file_meta_stamp(path: &Path) -> Option<(u64, SystemTime)> {
     let meta = fs::metadata(path).ok()?;
@@ -53,6 +146,21 @@ fn daemon_status_visual_eq(a: &Option<DaemonStatus>, b: &Option<DaemonStatus>) -
                 && x.active_camera_routes == y.active_camera_routes
                 && x.endpoint == y.endpoint
                 && x.error == y.error
+                && x.wg_e2e_ok == y.wg_e2e_ok
+                && x.wg_e2e_rtt_ms == y.wg_e2e_rtt_ms
+        }
+        _ => false,
+    }
+}
+
+fn daemon_status_lifecycle_eq(a: &Option<DaemonStatus>, b: &Option<DaemonStatus>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            daemon_status_visual_eq(a, b)
+                && x.pid == y.pid
+                && x.run_id == y.run_id
+                && x.mode == y.mode
         }
         _ => false,
     }
@@ -324,6 +432,8 @@ struct BackgroundServicesCtx {
     headless: bool,
     start_minimized: bool,
     services_started: Arc<AtomicBool>,
+    update_check_started: Arc<AtomicBool>,
+    update_dir: Arc<Mutex<Option<PathBuf>>>,
     app_handle: rune::AppHandle<AppState>,
     tray_slot: Arc<Mutex<Option<Tray>>>,
     watch_downloads_since: Arc<AtomicU64>,
@@ -331,6 +441,31 @@ struct BackgroundServicesCtx {
     connect_started: Arc<AtomicBool>,
     startup_scrub_lock: Arc<Mutex<()>>,
     startup_snapshot: Arc<Mutex<Option<StartupSnapshot>>>,
+}
+
+fn start_update_check_once(ctx: &BackgroundServicesCtx) {
+    if ctx.headless || ctx.update_check_started.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let upd_dir = ctx
+        .update_dir
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_else(|| data_dir().unwrap_or_else(|_| std::env::temp_dir().join("ShareCordBR")));
+    let h_upd = ctx.app_handle.clone();
+    let _ = thread::Builder::new()
+        .name("update-check".into())
+        .stack_size(BG_THREAD_STACK_BYTES)
+        .spawn(move || {
+            if let Some(info) =
+                golive_core::update::check_latest_update_cached(&upd_dir, env!("CARGO_PKG_VERSION"))
+            {
+                h_upd.update(move |s: &mut AppState, _| {
+                    s.available_update = Some(info);
+                });
+            }
+        });
 }
 
 fn start_background_services_once(ctx: &BackgroundServicesCtx) {
@@ -352,6 +487,7 @@ fn start_background_services_once(ctx: &BackgroundServicesCtx) {
             needs_singbox_verify: true,
         });
     let dir = snap.dir;
+    *ctx.update_dir.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir.clone());
     let initial_status = snap.initial_status;
     let initial_meta = snap.initial_meta;
     let custom_phoenix_exe = snap.custom_phoenix_exe;
@@ -372,6 +508,7 @@ fn start_background_services_once(ctx: &BackgroundServicesCtx) {
     let fallback_open = ctx.start_minimized;
     let _ = thread::Builder::new()
         .name("tray-init".into())
+        .stack_size(BG_THREAD_STACK_BYTES)
         .spawn(move || {
             let h_cb = h_tray.clone();
             let spec = TraySpec::new(APP_ID, "ShareCordBR", build_tray_icon(initial_active))
@@ -415,8 +552,10 @@ fn start_background_services_once(ctx: &BackgroundServicesCtx) {
     let boot_task_dir = dir.clone();
     let connect_started_flag = Arc::clone(&ctx.connect_started);
     let scrub_lock = Arc::clone(&ctx.startup_scrub_lock);
+    let trim_after_boot = ctx.start_minimized;
     let _ = thread::Builder::new()
         .name("startup-scan".into())
+        .stack_size(BG_THREAD_STACK_BYTES)
         .spawn(move || {
             golive_core::update::cleanup_leftover_old_exe();
 
@@ -473,7 +612,9 @@ fn start_background_services_once(ctx: &BackgroundServicesCtx) {
                 Vec::new()
             };
             let has_saved_proton_session = proton_session_path(&boot_task_dir).is_file();
-            let _ = resolve_discord_hosts_cached(None);
+            if !trim_after_boot {
+                let _ = resolve_discord_hosts_cached(None);
+            }
 
             h_boot.update_if(move |s: &mut AppState, _| {
                 let mut changed = false;
@@ -527,20 +668,9 @@ fn start_background_services_once(ctx: &BackgroundServicesCtx) {
                     cleanup_stale_runtime_unchecked(&boot_task_dir);
                 }
             }
-        });
-
-    // Silent cached GitHub release check (30m TTL + ETag / 304)
-    let h_upd = ctx.app_handle.clone();
-    let upd_dir = dir.clone();
-    let _ = thread::Builder::new()
-        .name("update-check".into())
-        .spawn(move || {
-            if let Some(info) =
-                golive_core::update::check_latest_update_cached(&upd_dir, env!("CARGO_PKG_VERSION"))
-            {
-                h_upd.update(move |s: &mut AppState, _| {
-                    s.available_update = Some(info);
-                });
+            if trim_after_boot {
+                set_process_background_mode(true);
+                trim_process_memory();
             }
         });
 
@@ -550,6 +680,7 @@ fn start_background_services_once(ctx: &BackgroundServicesCtx) {
     let wake = Arc::clone(&ctx.poller_wake);
     let _ = thread::Builder::new()
         .name("status-poller".into())
+        .stack_size(BG_THREAD_STACK_BYTES)
         .spawn(move || {
             let status_path = status_file_path(&dir);
             let downloads_dir =
@@ -558,7 +689,6 @@ fn start_background_services_once(ctx: &BackgroundServicesCtx) {
             let mut last_meta = initial_meta;
             let mut last_seq = 0u64;
             let mut liveness_misses: u8 = 0;
-            let mut first_tick = true;
 
             while !STOP_POLLER.load(Ordering::Acquire) {
                 let was_active = last_seen.as_ref().is_some_and(|d| d.active);
@@ -566,15 +696,14 @@ fn start_background_services_once(ctx: &BackgroundServicesCtx) {
                 let wait = if was_active || watch_since > 0 {
                     Duration::from_millis(1000)
                 } else {
-                    Duration::from_millis(3000)
+                    Duration::from_millis(10_000)
                 };
                 let prev_seq = last_seq;
                 wake.wait_timeout(&mut last_seq, wait);
                 if STOP_POLLER.load(Ordering::Acquire) {
                     break;
                 }
-                let explicitly_woken = prev_seq != last_seq || first_tick;
-                first_tick = false;
+                let explicitly_woken = prev_seq != last_seq;
 
                 let meta = file_meta_stamp(&status_path);
                 let should_read_status = if explicitly_woken || meta != last_meta {
@@ -612,9 +741,7 @@ fn start_background_services_once(ctx: &BackgroundServicesCtx) {
                         }
                     };
                     if let Some(next) = next
-                        && (explicitly_woken
-                            || !daemon_status_visual_eq(&next, &last_seen)
-                            || next != last_seen)
+                        && (explicitly_woken || !daemon_status_lifecycle_eq(&next, &last_seen))
                     {
                         let visual_changed = !daemon_status_visual_eq(&next, &last_seen);
                         last_seen = next.clone();
@@ -623,7 +750,7 @@ fn start_background_services_once(ctx: &BackgroundServicesCtx) {
                                 return false;
                             }
                             let prev_visual_eq = daemon_status_visual_eq(&s.daemon_status, &next);
-                            if s.daemon_status != next {
+                            if !daemon_status_lifecycle_eq(&s.daemon_status, &next) {
                                 let dropped_active = s.is_tunnel_active()
                                     && !next.as_ref().is_some_and(|d| d.active);
                                 if dropped_active {
@@ -738,10 +865,12 @@ fn main() {
         ..AppSpec::new("ShareCordBR", (500.0, 610.0), default_app_state, view)
     };
     spec.min_size = Some((460.0, 520.0));
-    spec.families = ("Segoe UI", "Cascadia Mono, Consolas");
+    spec.families = ("Segoe UI", "Consolas");
 
     let tray_slot: Arc<Mutex<Option<Tray>>> = Arc::new(Mutex::new(None));
     let services_started = Arc::new(AtomicBool::new(false));
+    let update_check_started = Arc::new(AtomicBool::new(false));
+    let update_dir: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
     let watch_downloads_since = Arc::new(AtomicU64::new(0));
     let poller_wake = Arc::new(PollerWake::default());
     let connect_started = Arc::new(AtomicBool::new(false));
@@ -752,10 +881,27 @@ fn main() {
         .args(rune_args)
         .titlebar(Titlebar::new(TITLEBAR_HEIGHT))
         .keep_running()
+        .task_pool_keep_threads(0)
+        .cpu_first(CpuFirst::Only)
         .release_gpu_when_closed()
+        .release_gpu_when_minimized(Duration::from_secs(5))
+        .gpu_memory_policy(GpuMemoryPolicy::Manual {
+            block_size: (4 * 1024 * 1024)..(4 * 1024 * 1024),
+        })
+        .frame_latency(1)
+        .on_rest(on_window_rest)
+        .on_memory_warning(on_memory_warning)
+        .on_visibility(on_window_visibility)
+        .on_close(on_window_close)
         .on_close_request(on_close_request)
         .on_quit_request_with_reason(on_quit_request)
         .on_quit(on_quit);
+
+    if !headless {
+        app = app.on_window(|_: &WindowHandle| {
+            set_process_background_mode(false);
+        });
+    }
 
     if start_minimized && !headless {
         app = app.windowless();
@@ -766,6 +912,8 @@ fn main() {
         headless,
         start_minimized,
         services_started,
+        update_check_started,
+        update_dir,
         app_handle: app_handle.clone(),
         tray_slot: Arc::clone(&tray_slot),
         watch_downloads_since: Arc::clone(&watch_downloads_since),
@@ -857,7 +1005,9 @@ fn main() {
             },
         )
         .on_ready(move |_: &WindowHandle| {
+            set_process_background_mode(false);
             start_background_services_once(&ready_bg_ctx);
+            start_update_check_once(&ready_bg_ctx);
         });
 
     app.run();
