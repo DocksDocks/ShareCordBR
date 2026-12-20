@@ -2173,7 +2173,7 @@ pub fn prewarm_proton_session_async() {
         }
         let _ = thread::Builder::new()
             .name("proton-prewarm".into())
-            .stack_size(256 * 1024)
+            .stack_size(512 * 1024)
             .spawn(|| {
                 let client = ProtonClient::new(DEFAULT_PROTON_APP_VER);
                 if let Ok(s) = client.request_typed::<UnauthSessionResponse>(
@@ -2223,7 +2223,7 @@ fn enqueue_logout(app_ver: String, uid: Zeroizing<String>, token: Zeroizing<Stri
     }
     let spawned = thread::Builder::new()
         .name("proton-logout".into())
-        .stack_size(256 * 1024)
+        .stack_size(512 * 1024)
         .spawn(move || {
             struct DecGuard;
             impl Drop for DecGuard {

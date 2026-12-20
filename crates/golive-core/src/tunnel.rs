@@ -1242,6 +1242,19 @@ where
     )
 }
 
+fn spawn_prewarm_file_page_cache(path: PathBuf) -> std::io::Result<thread::JoinHandle<()>> {
+    thread::Builder::new()
+        .name("prewarm-singbox".into())
+        .stack_size(DAEMON_THREAD_STACK_BYTES)
+        .spawn(move || {
+            if let Ok(mut f) = File::open(&path) {
+                // Heap-allocate the read sink: a 256 KiB stack array overflows a 256 KiB stack.
+                let mut sink = vec![0u8; 64 * 1024];
+                while matches!(f.read(&mut sink), Ok(n) if n > 0) {}
+            }
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn start_tunnel_elevated_with_hooks<F, P>(
     data_dir: &Path,
@@ -1324,16 +1337,7 @@ where
     };
 
     // Pre-warm sing-box.exe into the OS page cache during UAC think-time so daemon SHA-256 hits RAM.
-    let prewarm_path = assets.exe_path.clone();
-    let _ = thread::Builder::new()
-        .name("prewarm-singbox".into())
-        .stack_size(DAEMON_THREAD_STACK_BYTES)
-        .spawn(move || {
-            if let Ok(mut f) = File::open(&prewarm_path) {
-                let mut sink = [0u8; 256 * 1024];
-                while matches!(f.read(&mut sink), Ok(n) if n > 0) {}
-            }
-        });
+    let _ = spawn_prewarm_file_page_cache(assets.exe_path.clone());
 
     let mut args = vec![
         "--tunnel-daemon".to_owned(),
@@ -4238,5 +4242,19 @@ mod tests {
             msg.contains("panic: runtime nil pointer"),
             "expected panic header preserved, got: {msg}"
         );
+    }
+
+    #[test]
+    fn prewarm_file_page_cache_runs_safely_on_bounded_stack() {
+        let path = std::env::temp_dir().join(format!(
+            "sharecord-prewarm-{}-{}.bin",
+            std::process::id(),
+            unix_ms()
+        ));
+        let data = vec![0x5Au8; 320 * 1024];
+        fs::write(&path, &data).expect("write temp prewarm file");
+        let jh = spawn_prewarm_file_page_cache(path.clone()).expect("spawn prewarm thread");
+        jh.join().expect("prewarm thread should not overflow stack");
+        let _ = fs::remove_file(&path);
     }
 }

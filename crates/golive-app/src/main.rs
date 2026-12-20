@@ -40,8 +40,8 @@ use ui::{
 
 const APP_ID: &str = "br.com.sharecordbr.app";
 const DOWNLOADS_WATCH_TTL_MS: u64 = 10 * 60 * 1000;
-const BG_THREAD_STACK_BYTES: usize = 256 * 1024;
-const TRIM_THREAD_STACK_BYTES: usize = 128 * 1024;
+const BG_THREAD_STACK_BYTES: usize = 512 * 1024;
+const TRIM_THREAD_STACK_BYTES: usize = 256 * 1024;
 static STOP_POLLER: AtomicBool = AtomicBool::new(false);
 static TRIM_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 

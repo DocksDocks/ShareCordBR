@@ -4102,7 +4102,7 @@ fn launch_captcha_window(s: &mut AppState, tx: &mut Tx, url: &str) {
     let cap_handle = s.captcha_handle.clone();
     let spawn_res = std::thread::Builder::new()
         .name("proton-captcha".into())
-        .stack_size(512 * 1024)
+        .stack_size(1024 * 1024)
         .spawn(move || {
             let outcome =
                 crate::captcha_webview::run_captcha_webview(&url_owned, &data_dir, &cap_handle);
@@ -4471,7 +4471,7 @@ pub fn toggle_tunnel_async(s: &mut AppState) {
         let h_stage = handle.clone();
         let spawned = std::thread::Builder::new()
             .name("tunnel-op".into())
-            .stack_size(256 * 1024)
+            .stack_size(512 * 1024)
             .spawn(move || {
                 let outcome = catch_unwind(AssertUnwindSafe(|| {
                     let (res, stopped_exes) = std::thread::scope(|scope| {
@@ -4555,7 +4555,7 @@ pub fn toggle_tunnel_async(s: &mut AppState) {
         connect_started.store(true, Ordering::Release);
         let spawned = std::thread::Builder::new()
             .name("tunnel-op".into())
-            .stack_size(256 * 1024)
+            .stack_size(512 * 1024)
             .spawn(move || {
                 let h_stage = handle.clone();
                 let cancel_stage = Arc::clone(&cancel);
@@ -4613,7 +4613,7 @@ pub fn toggle_tunnel_async(s: &mut AppState) {
                                 let cp = custom_phoenix.clone();
                                 if let Ok(jh) = std::thread::Builder::new()
                                     .name("discord-stop-overlap".into())
-                                    .stack_size(256 * 1024)
+                                    .stack_size(512 * 1024)
                                     .spawn(move || {
                                         let Some(local) =
                                             std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
